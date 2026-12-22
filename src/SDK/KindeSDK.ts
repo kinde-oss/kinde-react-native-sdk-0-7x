@@ -1,3 +1,4 @@
+import './polyfills';
 import { jwtDecode } from 'jwt-decode';
 import Url from 'url-parse';
 import { UnAuthenticatedException } from '../common/exceptions/unauthenticated.exception';
@@ -47,8 +48,9 @@ import type { StepUpAuthorization } from './OAuth/AuthorizationCode';
 const STEP_UP_CLOCK_SKEW_SECONDS = 30;
 
 /**
- * js-utils bounds discovery at 30 s. This outer bound only matters if its
- * own timeout cannot fire (for example, a runtime without `DOMException`).
+ * js-utils bounds discovery at 30 s. This outer bound is a safety net in case
+ * its own timeout never fires. (React Native 0.73 lacks `DOMException`, which
+ * that timeout needs; the SDK polyfills it in `./polyfills`.)
  */
 const DISCOVERY_TIMEOUT_MS = 35 * 1000;
 
@@ -145,8 +147,18 @@ class KindeSDK extends runtime.BaseAPI {
     public authBrowserOptions?: AuthBrowserOptions;
     private readonly minimumTokenValiditySeconds = 10;
     private static refreshInFlight = new Map<string, Promise<TokenResponse>>();
-    /** Only one step-up at a time; tokens are stored once for the whole app. */
-    private static stepUpInFlight = false;
+    /**
+     * Browser authorizations in progress, for the whole app: tokens are stored
+     * once, and react-native-app-auth keeps only one pending authorization, so
+     * starting another one would leave the first unsettled for good.
+     * Sign-ins may overlap each other, as before; a step-up overlaps nothing.
+     * Only the latest sign-in is tracked: an earlier one that a newer sign-in
+     * replaced may never settle, and must not block step-up forever.
+     */
+    private static authorizationsInFlight: {
+        signIn: object | null;
+        stepUp: boolean;
+    } = { signIn: null, stepUp: false };
     /**
      * Refresh tokens of sessions a step-up has replaced. A refresh that uses one
      * of them and finishes later must neither save its tokens nor clear storage.
@@ -244,6 +256,31 @@ class KindeSDK extends runtime.BaseAPI {
     }
 
     /**
+     * Registers a sign-in, unless a step-up is open: a sign-in would clear the
+     * session the step-up belongs to and leave its browser request unsettled.
+     * @returns A ticket to pass to `endSignIn()`, or `null` when the sign-in
+     * must not start.
+     */
+    private beginSignIn(): object | null {
+        if (KindeSDK.authorizationsInFlight.stepUp) {
+            console.warn(
+                'A step-up is in progress; the sign-in was not started.'
+            );
+            return null;
+        }
+        const ticket = {};
+        KindeSDK.authorizationsInFlight.signIn = ticket;
+        return ticket;
+    }
+
+    /** Releases the sign-in, unless a newer one has replaced it. */
+    private endSignIn(ticket: object) {
+        if (KindeSDK.authorizationsInFlight.signIn === ticket) {
+            KindeSDK.authorizationsInFlight.signIn = null;
+        }
+    }
+
+    /**
      * The function takes an object as an argument, and if the object is empty, it will use the default
      * object
      * @param {AdditionalParameters} additionalParameters - LoginAdditionalParameters = {}
@@ -256,19 +293,26 @@ class KindeSDK extends runtime.BaseAPI {
         authBrowserOptions?: AuthBrowserOptions
     ): Promise<TokenResponse | null> {
         checkAdditionalParameters(additionalParameters);
-        await this.cleanUp();
-        const auth = new AuthorizationCode();
-        const additionalParametersMerged = {
-            ...this.additionalParameters,
-            ...additionalParameters
-        };
-        const resolvedOptions = authBrowserOptions || this.authBrowserOptions;
-        return auth.authenticate(
-            this,
-            'login',
-            additionalParametersMerged,
-            resolvedOptions
-        );
+        const ticket = this.beginSignIn();
+        if (!ticket) return null;
+        try {
+            await this.cleanUp();
+            const auth = new AuthorizationCode();
+            const additionalParametersMerged = {
+                ...this.additionalParameters,
+                ...additionalParameters
+            };
+            const resolvedOptions =
+                authBrowserOptions || this.authBrowserOptions;
+            return await auth.authenticate(
+                this,
+                'login',
+                additionalParametersMerged,
+                resolvedOptions
+            );
+        } finally {
+            this.endSignIn(ticket);
+        }
     }
 
     /**
@@ -287,22 +331,29 @@ class KindeSDK extends runtime.BaseAPI {
         authBrowserOptions?: AuthBrowserOptions
     ): Promise<TokenResponse | null> {
         checkAdditionalParameters(additionalParameters);
-        await this.cleanUp();
+        const ticket = this.beginSignIn();
+        if (!ticket) return null;
+        try {
+            await this.cleanUp();
 
-        const auth = new AuthorizationCode();
-        const additionalParametersMerged = {
-            ...this.additionalParameters,
-            ...additionalParameters
-        };
+            const auth = new AuthorizationCode();
+            const additionalParametersMerged = {
+                ...this.additionalParameters,
+                ...additionalParameters
+            };
 
-        const resolvedOptions = authBrowserOptions || this.authBrowserOptions;
+            const resolvedOptions =
+                authBrowserOptions || this.authBrowserOptions;
 
-        return auth.authenticate(
-            this,
-            'registration',
-            additionalParametersMerged,
-            resolvedOptions
-        );
+            return await auth.authenticate(
+                this,
+                'registration',
+                additionalParametersMerged,
+                resolvedOptions
+            );
+        } finally {
+            this.endSignIn(ticket);
+        }
     }
 
     /**
@@ -986,8 +1037,11 @@ class KindeSDK extends runtime.BaseAPI {
      * before a sensitive action.
      *
      * The session is replaced only on success. In every other case the new
-     * tokens are discarded and the existing session stays in place (if saving
-     * and then restoring both fail, it rejects with `token_persistence_failed`).
+     * tokens are discarded and the existing session stays in place. If saving
+     * fails it rejects with `token_persistence_failed`; the previous session is
+     * put back unless that write fails too. While a step-up is open,
+     * `login()`/`register()` resolve `null` without starting, and a step-up
+     * cannot start while a sign-in is open (`step_up_in_progress`).
      * `iosCustomBrowser` is ignored: a separate browser app cannot report a cancel.
      *
      * @param {StepUpOptions} options - `acr`, `maxAge` (at least one), and optional
@@ -1005,15 +1059,23 @@ class KindeSDK extends runtime.BaseAPI {
     ): Promise<TokenResponse | null> {
         const request = this.validateStepUpOptions(options);
 
-        if (KindeSDK.stepUpInFlight) {
+        const inFlight = KindeSDK.authorizationsInFlight;
+        if (inFlight.stepUp || inFlight.signIn !== null) {
             throw new StepUpError(
                 'step_up_in_progress',
-                'Another step-up is already in progress.'
+                inFlight.stepUp
+                    ? 'Another step-up is already in progress.'
+                    : 'A sign-in is in progress.'
             );
         }
-        KindeSDK.stepUpInFlight = true;
+        inFlight.stepUp = true;
 
         try {
+            // Any clearAll() from here on (logout(), a failed refresh, or
+            // KindeProvider signing the user out) means the session this
+            // step-up belongs to has ended, even if the same user's tokens
+            // are written back afterwards (e.g. by a refresh that was running).
+            const generation = Storage.getSessionGeneration();
             const session = await Storage.getToken();
             const subject = this.sessionSubject(session);
             if (!session?.access_token || !subject) {
@@ -1049,10 +1111,10 @@ class KindeSDK extends runtime.BaseAPI {
                 subject,
                 hasRefreshToken: Boolean(session.refresh_token)
             });
-            await this.saveStepUpTokens(tokens, subject);
+            await this.saveStepUpTokens(tokens, subject, generation);
             return tokens;
         } finally {
-            KindeSDK.stepUpInFlight = false;
+            KindeSDK.authorizationsInFlight.stepUp = false;
         }
     }
 
@@ -1377,12 +1439,16 @@ class KindeSDK extends runtime.BaseAPI {
      * accounts meanwhile. Refreshes of the replaced session are told to keep
      * their hands off the new tokens.
      */
-    private async saveStepUpTokens(tokens: TokenResponse, subject: string) {
+    private async saveStepUpTokens(
+        tokens: TokenResponse,
+        subject: string,
+        generation: number
+    ) {
         await this.waitForRefreshesInFlight();
 
-        const generation = Storage.getSessionGeneration();
         const previous = await Storage.getToken();
         if (
+            Storage.getSessionGeneration() !== generation ||
             !previous?.access_token ||
             this.sessionSubject(previous) !== subject
         ) {

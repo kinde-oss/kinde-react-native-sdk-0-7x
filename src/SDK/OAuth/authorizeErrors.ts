@@ -63,6 +63,11 @@ export type OAuthErrorResponse = {
     errorDescription: string;
     /** The callback's `state`, when the native layer kept it (iOS only). */
     state: string | null;
+    /**
+     * Whether the callback's query reached JS (iOS, in
+     * `userInfo.OIDOAuthErrorResponseErrorKey`). Only then can `state` be checked.
+     */
+    hasResponse: boolean;
 };
 
 const asString = (value: unknown): string | null =>
@@ -99,7 +104,8 @@ export const readOAuthError = (error: unknown): OAuthErrorResponse | null => {
                 (code !== null && !APP_AUTH_CODES.includes(code) ? code : null),
             errorDescription:
                 asString(response?.error_description) ?? messageOf(native),
-            state: asString(response?.state)
+            state: asString(response?.state),
+            hasResponse: responseError !== null
         };
     }
 
@@ -108,7 +114,8 @@ export const readOAuthError = (error: unknown): OAuthErrorResponse | null => {
         return {
             error: code,
             errorDescription: messageOf(native),
-            state: null
+            state: null,
+            hasResponse: false
         };
     }
 

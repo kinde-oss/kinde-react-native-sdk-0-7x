@@ -4,7 +4,7 @@
  *
  * - `invalid_options`: `acr` or `maxAge` was missing or not valid.
  * - `no_session`: there is no signed-in user to step up.
- * - `step_up_in_progress`: another step-up has not finished yet.
+ * - `step_up_in_progress`: another step-up, or a sign-in, has not finished yet.
  * - `step_up_not_supported`: `acr` was requested and discovery does not advertise
  *   `acr_values_supported`. (A `maxAge`-only step-up asks for a full sign-in
  *   with `prompt=login` instead.)
@@ -13,14 +13,17 @@
  * - `authorization_failed`: the authorization request failed. `oauthError` is
  *   Kinde's OAuth error code when there was one, and `nativeCode` and
  *   `errorDescription` hold what `react-native-app-auth` reported. This
- *   includes an iOS error redirect whose `state` belongs to another request.
+ *   includes an iOS error redirect whose `state` is missing or belongs to
+ *   another request.
  * - `token_exchange_failed`: the token endpoint failed, timed out or answered with an error.
  * - `token_validation_failed`: the new tokens did not match the request or the
  *   current user. This includes the user choosing a different account on
  *   Kinde's page during the step-up.
  * - `session_changed`: while the step-up was running, the app's stored session
- *   was cleared (for example by `logout()`) or replaced by another user's
- *   session. The new tokens were discarded.
+ *   was cleared (any `clearAll()`: `logout()`/`cleanUp()`, a refresh that failed
+ *   with `invalid_grant` or left no usable token, or `KindeProvider` signing
+ *   the user out), even if the same user's tokens were written back afterwards,
+ *   or it was replaced by another user's session. The new tokens were discarded.
  * - `token_persistence_failed`: the new tokens could not be saved.
  */
 export type StepUpErrorCode =
@@ -43,8 +46,9 @@ export class StepUpError extends Error {
     public readonly errorDescription: string | null;
     /**
      * For `authorization_failed`: the code `react-native-app-auth` rejected with.
-     * On iOS this is a generic code such as `authentication_failed`; use
-     * `oauthError` for Kinde's code.
+     * On iOS, non-standard OAuth errors get a generic code such as
+     * `authentication_failed` (standard ones keep their own); use `oauthError`
+     * for Kinde's code.
      */
     public readonly nativeCode: string | null;
     /**

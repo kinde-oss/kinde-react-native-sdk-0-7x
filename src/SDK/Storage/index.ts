@@ -24,8 +24,9 @@ class Storage extends BaseStore {
     }
 
     /**
-     * A number that changes whenever the stored session is cleared (sign-out,
-     * the start of a sign-in, or a failed refresh). Code that writes tokens
+     * A number that changes whenever the stored session is cleared: any
+     * `clearAll()`, including `logout()`, the clean-up `login()`/`register()`
+     * do before opening the browser, and a failed refresh. Code that writes tokens
      * after waiting on something can compare it before and after to tell that
      * the user signed out meanwhile.
      */

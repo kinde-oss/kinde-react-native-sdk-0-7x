@@ -71,6 +71,19 @@ const toAdditionalParameters = (
             if (!Object.prototype.hasOwnProperty.call(params, key)) continue;
             const value = (params as Record<string, unknown>)[key];
             if (value === undefined || value === null) continue;
+            // The step-up parameters keep their meaning when mixed with
+            // snake_case keys (e.g. a constructor-level org_code plus
+            // login({ acrValues, maxAge })); copied as-is, Kinde would ignore them.
+            if (key === 'acrValues') {
+                out.acr_values = Array.isArray(value)
+                    ? value.join(' ')
+                    : String(value);
+                continue;
+            }
+            if (key === 'maxAge') {
+                out.max_age = String(value);
+                continue;
+            }
             out[key] = Array.isArray(value)
                 ? (value as unknown[]).join(',')
                 : String(value);
@@ -427,9 +440,10 @@ class AuthorizationCode {
      * Errors are classified from the native error's structure, never from
      * Kinde's description (see `authorizeErrors.ts`; AppAuth's own fixed
      * messages are used only where there is no other signal). On Android the OAuth code is the
-     * error's `code`. On iOS `react-native-app-auth` reports a generic code
-     * (such as `authentication_failed`), and Kinde's code is read from
-     * `userInfo.OIDOAuthErrorResponseErrorKey`. If a runtime ever drops that
+     * error's `code`. On iOS `react-native-app-auth` keeps standard OAuth codes
+     * but reports a generic code (`authentication_failed`) for non-standard
+     * ones such as `unmet_authentication_requirements`, so Kinde's code is read
+     * from `userInfo.OIDOAuthErrorResponseErrorKey`. If a runtime ever drops that
      * userInfo, the error becomes a `StepUpError` (`authorization_failed`) that
      * keeps the native code and description; its type is never guessed from
      * the description.
@@ -544,9 +558,11 @@ class AuthorizationCode {
             // Native AppAuth checks `state` only on success redirects. On iOS the
             // error's state is available and must match ours; Android does not
             // keep it, so there an error redirect cannot be tied to this request.
+            // Kinde sends state on step-up error redirects, so on iOS a
+            // missing state counts as another request's, like a different one.
             const unrelated =
                 oauthError !== null &&
-                oauthError.state !== null &&
+                oauthError.hasResponse &&
                 oauthError.state !== state;
             if (oauthError && !unrelated) {
                 const details = {
@@ -568,9 +584,11 @@ class AuthorizationCode {
 
             throw new StepUpError(
                 'authorization_failed',
-                unrelated
-                    ? `Step-up received an error redirect for a different request: ${description}`
-                    : `Step-up authorization failed: ${description}`,
+                !unrelated
+                    ? `Step-up authorization failed: ${description}`
+                    : oauthError?.state === null
+                      ? `Step-up received an error redirect without a state, so it cannot be tied to this request: ${description}`
+                      : `Step-up received an error redirect for a different request: ${description}`,
                 {
                     errorDescription: description,
                     nativeCode,

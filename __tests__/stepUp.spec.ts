@@ -12,7 +12,9 @@ import {
     StepUpError,
     UnmetAuthenticationRequirementsError,
     LoginRequiredError,
-    StepUpRequiredError
+    StepUpRequiredError,
+    parseStepUpChallenge,
+    stepUpRequiredFromResponse
 } from '../src';
 
 const nodeCrypto = require('crypto');
@@ -74,6 +76,8 @@ global.FormData = FormDataMock;
 const SUPPORTED = 'https://supported.kinde.com';
 const UNSUPPORTED = 'https://unsupported.kinde.com';
 const FAILING = 'https://failing.kinde.com';
+// Kinde's "plan does not include step-up" state: claims listed, no acr_values_supported.
+const PLAN_LIMITED = 'https://plan-limited.kinde.com';
 
 const CLIENT_ID = 'client_123';
 const REDIRECT_URI = 'myapp://callback';
@@ -167,6 +171,12 @@ const installFetch = () => {
         if (url.endsWith('/.well-known/openid-configuration')) {
             const origin = url.replace('/.well-known/openid-configuration', '');
             if (origin === FAILING) return jsonResponse({}, 503);
+            if (origin === PLAN_LIMITED) {
+                return jsonResponse({
+                    issuer: origin,
+                    claims_supported: ['sub', 'acr', 'amr', 'auth_time']
+                });
+            }
             return jsonResponse(
                 origin === UNSUPPORTED
                     ? { issuer: origin }
@@ -233,6 +243,7 @@ beforeEach(() => {
     KindeSDK.stepUpTokenTimeoutMs = defaultTimeouts.token;
     // Tests reuse refresh token strings; real ones are unique.
     KindeSDK.supersededRefreshTokens.clear();
+    KindeSDK.authorizationsInFlight = { signIn: null, stepUp: false };
     installFetch();
     tokenEndpoint = async () => jsonResponse(stepUpTokens(SUPPORTED));
     authorize.mockImplementation(async () => ({
@@ -367,6 +378,124 @@ describe('stepUp: rejected before a browser opens', () => {
         });
         expect(authorize).not.toHaveBeenCalled();
         expect(mockKeychain.password).toBeNull();
+    });
+
+    test('login() and register() do not start while a step-up is open', async () => {
+        const before = signIn();
+        const sdk = createSdk();
+        const pending = deferred();
+        authorize.mockImplementationOnce(() => pending.promise);
+
+        const steppingUp = sdk.stepUp({ acr: 'mfa' });
+        await flush();
+
+        // e.g. an invitation deep link arriving while the step-up sheet is open
+        await expect(sdk.login()).resolves.toBeNull();
+        await expect(sdk.register()).resolves.toBeNull();
+        expect(authorize).toHaveBeenCalledTimes(1);
+        expect(Keychain.resetGenericPassword).not.toHaveBeenCalled();
+        expect(mockKeychain.password).toBe(before);
+
+        pending.resolve({
+            authorizationCode: 'step_up_code',
+            codeVerifier: 'step_up_verifier'
+        });
+        await expect(steppingUp).resolves.not.toBeNull();
+    });
+
+    test('a step-up does not start while a sign-in is open', async () => {
+        signIn();
+        const sdk = createSdk();
+        const pending = deferred();
+        authorize.mockImplementationOnce(() => pending.promise);
+
+        const signingIn = sdk.login();
+        await flush();
+
+        await expect(sdk.stepUp({ acr: 'mfa' })).rejects.toMatchObject({
+            code: 'step_up_in_progress'
+        });
+        expect(authorize).toHaveBeenCalledTimes(1);
+
+        pending.reject(
+            Object.assign(new Error('User cancelled flow'), {
+                code: 'authentication_error'
+            })
+        );
+        await expect(signingIn).resolves.toBeNull();
+    });
+
+    test('every way a sign-in ends releases the guard', async () => {
+        const sdk = createSdk();
+        const stepUpWorks = async () => {
+            signIn();
+            authorize.mockImplementationOnce(async () => ({
+                authorizationCode: 'step_up_code',
+                codeVerifier: 'step_up_verifier'
+            }));
+            await expect(sdk.stepUp({ acr: 'mfa' })).resolves.not.toBeNull();
+        };
+        const cancel = Object.assign(new Error('User cancelled flow'), {
+            code: 'authentication_error'
+        });
+
+        // login() resolves null (cancel)
+        authorize.mockImplementationOnce(async () => {
+            throw cancel;
+        });
+        await expect(sdk.login()).resolves.toBeNull();
+        await stepUpWorks();
+
+        // login() and register() reject (clearing storage fails)
+        for (const method of ['login', 'register', 'createOrg']) {
+            Keychain.resetGenericPassword.mockImplementationOnce(async () => {
+                throw new Error('Keystore unavailable');
+            });
+            await expect(sdk[method]()).rejects.toThrow('Keystore unavailable');
+            await stepUpWorks();
+        }
+
+        // login() with invalid parameters never registers a sign-in
+        await expect(sdk.login('nope')).rejects.toThrow();
+        await stepUpWorks();
+    });
+
+    test('a sign-in replaced by a newer one does not block step-up when it never settles', async () => {
+        const sdk = createSdk();
+        // react-native-app-auth 8.3-8.4 on Android keeps only the latest
+        // authorize() promise, so the first one is never settled.
+        authorize.mockImplementationOnce(() => new Promise(() => undefined));
+        const abandoned = sdk.login();
+        await flush();
+        authorize.mockImplementationOnce(async () => {
+            throw Object.assign(new Error('User cancelled flow'), {
+                code: 'authentication_error'
+            });
+        });
+        await expect(sdk.login()).resolves.toBeNull();
+
+        signIn();
+        await expect(sdk.stepUp({ acr: 'mfa' })).resolves.not.toBeNull();
+        expect(abandoned).toBeInstanceOf(Promise);
+    });
+
+    test('login() works again after a step-up fails', async () => {
+        signIn();
+        const sdk = createSdk();
+        tokenEndpoint = async () => {
+            throw new TypeError('Network request failed');
+        };
+        await expect(sdk.stepUp({ acr: 'mfa' })).rejects.toMatchObject({
+            code: 'token_exchange_failed'
+        });
+
+        tokenEndpoint = async () => jsonResponse(sessionTokens());
+        authorize.mockImplementationOnce(async () => ({
+            authorizationCode: 'login_code',
+            codeVerifier: 'login_verifier'
+        }));
+        await expect(sdk.login()).resolves.not.toBeNull();
+        expect(authorize).toHaveBeenCalledTimes(2);
     });
 
     test('a second step-up while one is running', async () => {
@@ -1090,6 +1219,48 @@ describe('stepUp: errors are classified from the native structure', () => {
         });
     });
 
+    test('an iOS error redirect without a state is not treated as final', async () => {
+        signIn();
+        rejectAuthorizeWith(
+            iosOAuthError(
+                'unmet_authentication_requirements',
+                'The requested authentication context could not be met',
+                { state: null }
+            )
+        );
+        const sdk = createSdk();
+
+        const rejection = await sdk.stepUp({ acr: 'mfa' }).catch((e) => e);
+
+        expect(rejection).not.toBeInstanceOf(
+            UnmetAuthenticationRequirementsError
+        );
+        expect(rejection).toMatchObject({
+            code: 'authorization_failed',
+            oauthError: 'unmet_authentication_requirements'
+        });
+        expect(rejection.message).toMatch(/without a state/);
+    });
+
+    test("react-native-app-auth 8.5+/9.x iOS 'No foreground window' is neither a cancel nor an OAuth error", async () => {
+        signIn();
+        rejectAuthorizeWith(
+            iosError({
+                message:
+                    'No foreground window is available to present authorization.',
+                domain: 'RCTErrorDomain',
+                userInfo: null
+            })
+        );
+        const sdk = createSdk();
+
+        await expect(sdk.stepUp({ acr: 'mfa' })).rejects.toMatchObject({
+            code: 'authorization_failed',
+            oauthError: null,
+            nativeCode: 'authentication_failed'
+        });
+    });
+
     test('an iOS state mismatch raised by AppAuth is not a Kinde error', async () => {
         signIn();
         rejectAuthorizeWith(
@@ -1294,6 +1465,45 @@ describe('stepUp: the session changes part-way', () => {
             code: 'session_changed'
         });
         expect(mockKeychain.password).toBeNull();
+    });
+
+    test('logout during the step-up, then a running refresh writes the same user back: the step-up is discarded', async () => {
+        signIn();
+        const sdk = createSdk();
+        const refresh = deferred();
+        tokenEndpoint = (_url, init) =>
+            init.body.get('grant_type') === 'refresh_token'
+                ? refresh.promise
+                : Promise.resolve(jsonResponse(stepUpTokens(SUPPORTED)));
+        const rewritten = {
+            ...sessionTokens({ refreshToken: 'refresh_rewritten' }),
+            access_token: jwt({
+                sub: SUB,
+                iss: SUPPORTED,
+                org_code: ORG,
+                exp: nowSeconds() + 3600,
+                tag: 'rewritten'
+            })
+        };
+
+        const refreshing = sdk.forceTokenRefresh();
+        await flush();
+        authorize.mockImplementation(async () => {
+            await sdk.cleanUp();
+            // On main, a refresh that finishes after logout() still saves its
+            // tokens (out of scope here); the step-up must not build on them.
+            refresh.resolve(jsonResponse(rewritten));
+            await refreshing;
+            return {
+                authorizationCode: 'step_up_code',
+                codeVerifier: 'step_up_verifier'
+            };
+        });
+
+        await expect(sdk.stepUp({ acr: 'mfa' })).rejects.toMatchObject({
+            code: 'session_changed'
+        });
+        expect(storedTokens()).toEqual(rewritten);
     });
 
     test('switching account during the step-up keeps the other account', async () => {
@@ -1658,6 +1868,36 @@ describe('login after a native error', () => {
         expect(Linking.canOpenURL).toHaveBeenCalledTimes(1);
     });
 
+    test('register() does not fall back after an OAuth error either', async () => {
+        failWith(
+            androidError(
+                'unmet_authentication_requirements',
+                'The requested authentication context could not be met'
+            )
+        );
+        const sdk = createSdk();
+
+        await expect(sdk.register({ acrValues: 'mfa' })).resolves.toBeNull();
+        expect(authorize).toHaveBeenCalledTimes(1);
+        expect(Linking.canOpenURL).not.toHaveBeenCalled();
+    });
+
+    test("still falls back after iOS 'No foreground window'", async () => {
+        failWith(
+            iosError({
+                message:
+                    'No foreground window is available to present authorization.',
+                domain: 'RCTErrorDomain',
+                userInfo: null
+            })
+        );
+        Linking.canOpenURL.mockResolvedValueOnce(false);
+        const sdk = createSdk();
+
+        await expect(sdk.login()).resolves.toBeNull();
+        expect(Linking.canOpenURL).toHaveBeenCalledTimes(1);
+    });
+
     test('a non-English iOS cancel resolves null without the fallback', async () => {
         failWith(
             iosCancel(
@@ -1703,6 +1943,42 @@ describe('login parameters', () => {
         });
     });
 
+    test.each([
+        ['login', 'login'],
+        ['register', 'create']
+    ])(
+        'keeps acrValues and maxAge when mixed with snake_case keys (%s)',
+        async (method, prompt) => {
+            const sdk = createSdk(SUPPORTED, { org_code: 'org_x' });
+
+            await sdk[method]({ acrValues: ['mfa', 'phr'], maxAge: 0 });
+
+            expect(lastAuthorizeParams()).toEqual({
+                prompt,
+                org_code: 'org_x',
+                acr_values: 'mfa phr',
+                max_age: '0'
+            });
+        }
+    );
+
+    test('the system-browser fallback keeps acrValues and maxAge with snake_case keys', async () => {
+        authorize.mockImplementation(async () => {
+            throw new TypeError("Cannot read property 'authorize' of null");
+        });
+        Linking.canOpenURL.mockResolvedValueOnce(false);
+        const sdk = createSdk(SUPPORTED, { org_code: 'org_x' });
+
+        await expect(
+            sdk.login({ acrValues: ['mfa'], maxAge: 0 })
+        ).resolves.toBeNull();
+
+        const url = Linking.canOpenURL.mock.calls[0][0];
+        expect(url).toMatch(/[?&]acr_values=mfa(&|$)/);
+        expect(url).toMatch(/[?&]max_age=0(&|$)/);
+        expect(url).toMatch(/[?&]org_code=org_x(&|$)/);
+    });
+
     test('requests without them are unchanged', async () => {
         const sdk = createSdk();
 
@@ -1715,6 +1991,65 @@ describe('login parameters', () => {
             org_code: 'org_x',
             lang: 'en'
         });
+    });
+});
+
+describe('plan without step-up (claims listed, no acr_values_supported)', () => {
+    test('is treated like step-up turned off (documented known limitation)', async () => {
+        const authTime = nowSeconds() - 60;
+        signIn(
+            sessionTokens({
+                issuer: PLAN_LIMITED,
+                idClaims: { acr: 'mfa', auth_time: authTime }
+            })
+        );
+        const sdk = createSdk(PLAN_LIMITED);
+
+        await expect(sdk.isStepUpSupported()).resolves.toBe(false);
+        await expect(sdk.stepUp({ acr: 'mfa' })).rejects.toMatchObject({
+            code: 'step_up_not_supported'
+        });
+        expect(authorize).not.toHaveBeenCalled();
+        await expect(sdk.getAuthenticationContext()).resolves.toMatchObject({
+            acr: 'mfa',
+            authTime: null
+        });
+        await expect(
+            sdk.hasAuthenticationContext({ maxAge: 600 })
+        ).resolves.toBe(false);
+    });
+});
+
+describe('RFC 9470 challenge helpers', () => {
+    const response = (status, header) => ({
+        status,
+        headers: {
+            get: (name) =>
+                name.toLowerCase() === 'www-authenticate' ? header : null
+        }
+    });
+    const challenge =
+        'Bearer error="insufficient_user_authentication", error_description="A different authentication level is required", acr_values="mfa", max_age="300"';
+
+    test('turn a 401 challenge into a StepUpRequiredError', () => {
+        const error = stepUpRequiredFromResponse(response(401, challenge));
+
+        expect(error).toBeInstanceOf(StepUpRequiredError);
+        expect(error).toMatchObject({ acr: 'mfa', maxAge: 300 });
+        expect(parseStepUpChallenge(response(401, challenge))).toEqual({
+            acr: 'mfa',
+            maxAge: 300,
+            errorDescription: 'A different authentication level is required'
+        });
+    });
+
+    test('return null for any other response', () => {
+        expect(
+            stepUpRequiredFromResponse(
+                response(401, 'Bearer error="invalid_token"')
+            )
+        ).toBeNull();
+        expect(stepUpRequiredFromResponse(response(403, challenge))).toBeNull();
     });
 });
 
