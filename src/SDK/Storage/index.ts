@@ -16,8 +16,22 @@ type StorageDriver = {
 };
 
 class Storage extends BaseStore {
+    /** Increases every time `clearAll()` runs. See `getSessionGeneration()`. */
+    private sessionGeneration = 0;
+
     constructor() {
         super();
+    }
+
+    /**
+     * A number that changes whenever the stored session is cleared: any
+     * `clearAll()`, including `logout()`, the clean-up `login()`/`register()`
+     * do before opening the browser, and a failed refresh. Code that writes tokens
+     * after waiting on something can compare it before and after to tell that
+     * the user signed out meanwhile.
+     */
+    getSessionGeneration(): number {
+        return this.sessionGeneration;
     }
 
     async getStorage(): Promise<StorageDriver> {
@@ -133,6 +147,7 @@ class Storage extends BaseStore {
     }
 
     async clearAll() {
+        this.sessionGeneration += 1;
         this.clear();
         const storage = await this.getStorage();
         return storage.clear();

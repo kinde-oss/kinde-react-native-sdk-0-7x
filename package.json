@@ -39,7 +39,7 @@
     ],
     "dependencies": {
         "@babel/runtime": "^7.19.4",
-        "@kinde/js-utils": "0.32.1",
+        "@kinde/js-utils": "0.33.0",
         "crypto-js": "^4.2.0",
         "jwt-decode": "^4.0.0",
         "url-parse": "^1.5.10"
@@ -83,7 +83,7 @@
         "prettier": "^3.0.0",
         "react": "18.2.0",
         "react-native": "0.73.0",
-        "react-native-app-auth": "^8.0.0",
+        "react-native-app-auth": "^8.3.0",
         "react-native-get-random-values": "^1.11.0",
         "react-native-keychain": "^10.0.0",
         "react-test-renderer": "18.2.0",
@@ -93,7 +93,7 @@
     "peerDependencies": {
         "react-native": ">= 0.73",
         "react-native-get-random-values": ">= 1.10",
-        "react-native-app-auth": ">= 8.0",
+        "react-native-app-auth": ">= 8.3.0",
         "react-native-keychain": ">= 10.0"
     },
     "overrides": {

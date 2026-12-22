@@ -190,7 +190,11 @@ export const additionalParametersToLoginMethodParams = (
         lang: additionalParameters.lang,
         loginHint: additionalParameters.login_hint,
         planInterest: additionalParameters.plan_interest,
-        pricingTableKey: additionalParameters.pricing_table_key
+        pricingTableKey: additionalParameters.pricing_table_key,
+        // Step-up parameters given in camelCase alongside snake_case keys.
+        acrValues: (additionalParameters as Partial<LoginMethodParams>)
+            .acrValues,
+        maxAge: (additionalParameters as Partial<LoginMethodParams>).maxAge
     };
 };
 
