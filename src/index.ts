@@ -70,8 +70,11 @@ export {
 export {
     UnmetAuthenticationRequirementsError,
     LoginRequiredError,
-    StepUpRequiredError
+    StepUpRequiredError,
+    parseStepUpChallenge,
+    stepUpRequiredFromResponse
 } from '@kinde/js-utils';
+export type { ParsedStepUpChallenge } from '@kinde/js-utils';
 export { StepUpError } from './common/exceptions/step-up.exception';
 export type { StepUpErrorCode } from './common/exceptions/step-up.exception';
 export type {

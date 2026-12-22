@@ -8,15 +8,19 @@ You can also use the React Native 0.7x starter kit [here](https://github.com/ki
 
 ## Requirements
 
-| Platform | Minimum Version |
-| -------- | --------------- |
-| iOS      | 12.0+           |
-| Android  | API 23+         |
+The minimums depend on the `react-native-app-auth` major version your app installs:
+
+|              | With `react-native-app-auth` 8.x | With `react-native-app-auth` 9.x |
+| ------------ | -------------------------------- | -------------------------------- |
+| React Native | 0.73+                            | 0.86+                            |
+| iOS          | 12.0+                            | 15.1+                            |
+| Android      | API 23+                          | API 24+                          |
 
 > [!NOTE]
 >
-> - **iOS:** 12.0+ is required due to the dependency on `react-native-app-auth`, which uses [AppAuth-iOS 2.0.0](https://github.com/openid/AppAuth-iOS/releases/tag/2.0.0). If your app targets iOS versions below 12.0, you will need to update your deployment target.
-> - **Android:** API 23+ is required due to the dependency on `react-native-keychain`, which has a minimum SDK version of [23](https://github.com/oblador/react-native-keychain/blob/v10.0.0/android/gradle.properties#L14).
+> - **React Native:** this SDK needs 0.73+. `react-native-app-auth` 9.x needs [0.86+](https://github.com/FormidableLabs/react-native-app-auth/releases); use 8.x for older React Native apps.
+> - **iOS:** with 8.x, 12.0+ is required by [AppAuth-iOS 2.0.0](https://github.com/openid/AppAuth-iOS/releases/tag/2.0.0). 9.x sets a 15.1 deployment target, and a fresh `pod install` resolves AppAuth-iOS 3.0.0. If your app targets an earlier iOS version, update your deployment target.
+> - **Android:** API 23+ is required by `react-native-keychain`, which has a minimum SDK version of [23](https://github.com/oblador/react-native-keychain/blob/v10.0.0/android/gradle.properties#L14). `react-native-app-auth` 9.x raises this to API 24.
 
 ## Development
 
@@ -121,15 +125,30 @@ await fetch('https://api.example.com/transfer', {
 });
 ```
 
-- `stepUp` resolves `null` when the user cancels and rejects for everything else. Unless it succeeds, the existing session is left exactly as it was.
-- `phr` meets an `mfa` requirement. `maxAge: 0` asks the user to authenticate again now.
-- `stepUp` defaults `orgCode` to the organization in the current access token, and `audience` to the one the SDK was configured with.
-- `isStepUpSupported()` reads `/.well-known/openid-configuration`. When the environment does not support step-up, `acr` is rejected and a `maxAge`-only step-up asks for a full sign-in instead. `getAuthenticationContext()` then reports `authTime: null`, so a `maxAge` check stays `false`.
-- **Platform difference:** on Android, Kinde's `unmet_authentication_requirements` and `login_required` errors reject with `UnmetAuthenticationRequirementsError` and `LoginRequiredError`. On iOS, `react-native-app-auth` only reports the standard OAuth error codes, so they arrive as a `StepUpError` with code `authorization_failed`, the native code (such as `authentication_failed`) in `nativeCode`, and Kinde's description in `errorDescription`.
+- **`null` or an error.** `stepUp` resolves `null` when the browser sheet is closed without an answer from Kinde. That includes the user cancelling, and also the user closing the sheet after Kinde showed its own error page (Kinde does this when a step-up that has started fails for a reason other than an unmet requirement) or after the network dropped. It rejects when Kinde redirects back with an error, and when anything in the SDK fails (see `StepUpError.code`). Unless it succeeds, the SDK does not keep the new tokens and the existing session stays in place. (If saving the new tokens fails and putting the previous ones back also fails, it rejects with `token_persistence_failed`.)
+- `UnmetAuthenticationRequirementsError` is a final answer: the user cannot meet the requirement (for example, no enrolled factor or no passkey), or the plan does not include step-up. Retrying the same request gets the same error. On Android, though, native AppAuth does not check `state` on error redirects, so the error cannot be tied to this request: don't permanently disable a feature because of a single one. (On iOS the SDK checks the error's `state` itself.) Other OAuth errors from Kinde reject with a `StepUpError` whose `oauthError` holds Kinde's code.
+- `phr` meets an `mfa` requirement. `maxAge: 0` asks the user to authenticate again now. `acr` is case-insensitive, and the same requirement object is accepted by `stepUp()` and `hasAuthenticationContext()`.
+- **Clocks.** Both calls compare `auth_time` with this device's clock and allow 30 seconds of skew: `auth_time` may be up to 30 seconds older than `maxAge` allows, and any amount in the future. For `maxAge: 0`, `stepUp()` accepts an authentication since the step-up started, while `hasAuthenticationContext()` accepts one within 30 seconds of now. A device clock more than 30 seconds ahead of Kinde's makes `maxAge` step-ups fail with `token_validation_failed`.
+- `stepUp` defaults `orgCode` to the organization in the current access token, and `audience` to the one the SDK was configured with. Multiple audiences are sent space-separated.
 - With an ephemeral browser session (`iosPrefersEphemeralSession`), the browser has no Kinde session to build on, so the user has to sign in fully, not just provide the missing factor.
-- `stepUp` needs the `react-native-app-auth` native module. Unlike `login`, it has no system-browser fallback.
+- `stepUp` needs the `react-native-app-auth` native module. Unlike `login`, it has no system-browser fallback. It ignores `iosCustomBrowser`: a separate browser app gives no callback when the user abandons it, so the step-up could never finish.
+- **Errors on iOS and Android.** Both platforms reject with the same error classes. On Android, Kinde's error code arrives as the native error's `code`. On iOS, `react-native-app-auth` reports a generic code, so the SDK reads Kinde's code from the native error's `userInfo`. If a React Native runtime ever drops that `userInfo`, the error arrives as a `StepUpError` with code `authorization_failed`, `oauthError: null`, the native code in `nativeCode` and Kinde's description in `errorDescription`.
 
-> **These checks run on the device and are for UI only.** `hasAuthenticationContext()` and `getAuthenticationContext()` read the stored tokens without verifying them. Your backend must check `acr` and `auth_time` on the verified access token for every sensitive request, and answer with an RFC 9470 `insufficient_user_authentication` challenge when they don't meet the requirement. `StepUpRequiredError` is exported for that case.
+#### Plans and discovery
+
+`isStepUpSupported()` reads `/.well-known/openid-configuration` and is `true` when it lists `acr_values_supported`. Kinde's [step-up documentation](https://docs.kinde.com/developer-tools/about/using-kinde-without-an-sdk/#step-up-authentication) describes three states:
+
+| Discovery                                                                          | Meaning                            | What this SDK does                                                                            |
+| ---------------------------------------------------------------------------------- | ---------------------------------- | --------------------------------------------------------------------------------------------- |
+| `acr_values_supported` listed                                                      | Step-up is available               | Sends `acr_values` and `max_age`                                                              |
+| `acr_values_supported` not listed; `acr`, `amr`, `auth_time` in `claims_supported` | Your plan does not include step-up | Rejects `acr` (`step_up_not_supported`); for `maxAge`, see the known limitation below         |
+| Neither listed                                                                     | Kinde has turned step-up off       | Rejects `acr`; a `maxAge`-only step-up sends `prompt=login` instead, and `authTime` is `null` |
+
+- `mfa` and `phr` need the [Kinde Scale or Enterprise plan](https://kinde.com/pricing/). On other plans Kinde answers `acr_values` with `unmet_authentication_requirements`.
+- Kinde's discovery document can lag a plan change by up to an hour, and the SDK (through `@kinde/js-utils`) caches the answer in memory for an hour, or 30 seconds after a failed request. After a plan change, restart the app to read discovery again.
+- **Known limitation:** like `@kinde/js-utils` 0.33.0, this SDK treats "plan does not include step-up" the same as "step-up turned off". On those plans a `maxAge` step-up therefore asks for a full sign-in (`prompt=login`) instead of sending `max_age`, and `getAuthenticationContext()` reports `authTime: null`, so `hasAuthenticationContext({ maxAge })` is always `false`, even though Kinde honours `max_age` there.
+
+> **These checks run on the device and are for UI only.** `hasAuthenticationContext()` and `getAuthenticationContext()` read the stored tokens without verifying them. Your backend must check `acr` and `auth_time` on the verified access token for every sensitive request (Kinde puts `auth_time` on the access token when it can establish it, and always on the ID token), and answer with an RFC 9470 `insufficient_user_authentication` challenge when they don't meet the requirement. In the app, `stepUpRequiredFromResponse(response)` turns such a `401` into a `StepUpRequiredError` carrying the `acr` and `maxAge` to pass to `stepUp()`, or returns `null` for any other response.
 
 ## Publishing
 

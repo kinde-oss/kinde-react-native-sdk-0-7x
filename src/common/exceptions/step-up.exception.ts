@@ -5,14 +5,22 @@
  * - `invalid_options`: `acr` or `maxAge` was missing or not valid.
  * - `no_session`: there is no signed-in user to step up.
  * - `step_up_in_progress`: another step-up has not finished yet.
- * - `step_up_not_supported`: discovery does not advertise `acr_values_supported`.
+ * - `step_up_not_supported`: `acr` was requested and discovery does not advertise
+ *   `acr_values_supported`. (A `maxAge`-only step-up asks for a full sign-in
+ *   with `prompt=login` instead.)
  * - `discovery_failed`: `/.well-known/openid-configuration` could not be read.
  * - `app_auth_unavailable`: the `react-native-app-auth` native module is not linked.
- * - `authorization_failed`: the authorization request failed. `nativeCode` and
- *   `errorDescription` hold what `react-native-app-auth` reported.
+ * - `authorization_failed`: the authorization request failed. `oauthError` is
+ *   Kinde's OAuth error code when there was one, and `nativeCode` and
+ *   `errorDescription` hold what `react-native-app-auth` reported. This
+ *   includes an iOS error redirect whose `state` belongs to another request.
  * - `token_exchange_failed`: the token endpoint failed, timed out or answered with an error.
- * - `token_validation_failed`: the new tokens did not match the request or the current user.
- * - `session_changed`: the user signed out or switched accounts during the step-up.
+ * - `token_validation_failed`: the new tokens did not match the request or the
+ *   current user. This includes the user choosing a different account on
+ *   Kinde's page during the step-up.
+ * - `session_changed`: while the step-up was running, the app's stored session
+ *   was cleared (for example by `logout()`) or replaced by another user's
+ *   session. The new tokens were discarded.
  * - `token_persistence_failed`: the new tokens could not be saved.
  */
 export type StepUpErrorCode =
@@ -35,9 +43,16 @@ export class StepUpError extends Error {
     public readonly errorDescription: string | null;
     /**
      * For `authorization_failed`: the code `react-native-app-auth` rejected with.
-     * On iOS this is a generic code such as `authentication_failed`, not the OAuth error.
+     * On iOS this is a generic code such as `authentication_failed`; use
+     * `oauthError` for Kinde's code.
      */
     public readonly nativeCode: string | null;
+    /**
+     * For `authorization_failed`: the OAuth `error` Kinde redirected back with
+     * (for example `access_denied`), or `null` when the failure did not come
+     * from Kinde or the native layer did not keep the code.
+     */
+    public readonly oauthError: string | null;
     /** The underlying error, when there was one. */
     public readonly cause?: unknown;
 
@@ -47,6 +62,7 @@ export class StepUpError extends Error {
         details: {
             errorDescription?: string | null;
             nativeCode?: string | null;
+            oauthError?: string | null;
             cause?: unknown;
         } = {}
     ) {
@@ -55,6 +71,7 @@ export class StepUpError extends Error {
         this.code = code;
         this.errorDescription = details.errorDescription ?? null;
         this.nativeCode = details.nativeCode ?? null;
+        this.oauthError = details.oauthError ?? null;
         if (details.cause !== undefined) this.cause = details.cause;
         Object.setPrototypeOf(this, StepUpError.prototype);
     }

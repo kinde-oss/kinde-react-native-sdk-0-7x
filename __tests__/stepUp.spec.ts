@@ -122,16 +122,17 @@ const lastAuthorizeParams = () =>
 /** Tokens the token endpoint returns for a step-up; defaults satisfy the request. */
 const stepUpTokens = (issuer, overrides = {}) => {
     const sent = lastAuthorizeParams();
-    const { idClaims = {}, ...rest } = overrides;
+    const { idClaims = {}, accessClaims = {}, ...rest } = overrides;
     return {
         access_token: jwt({
             sub: SUB,
             iss: issuer,
             aud: [],
-            org_code: ORG,
+            org_code: sent.org_code ?? ORG,
             exp: nowSeconds() + 3600,
             acr: sent.acr_values ?? undefined,
-            tag: 'stepped_up'
+            tag: 'stepped_up',
+            ...accessClaims
         }),
         id_token: jwt({
             sub: SUB,
@@ -230,6 +231,8 @@ beforeEach(() => {
     NativeModules.RNAppAuth = {};
     KindeSDK.stepUpRefreshWaitMs = defaultTimeouts.wait;
     KindeSDK.stepUpTokenTimeoutMs = defaultTimeouts.token;
+    // Tests reuse refresh token strings; real ones are unique.
+    KindeSDK.supersededRefreshTokens.clear();
     installFetch();
     tokenEndpoint = async () => jsonResponse(stepUpTokens(SUPPORTED));
     authorize.mockImplementation(async () => ({
@@ -265,6 +268,7 @@ describe('stepUp: authorization request', () => {
         expect(params).toEqual({
             supports_reauth: 'true',
             nonce: expect.any(String),
+            state: expect.any(String),
             org_code: ORG,
             ...expected
         });
@@ -311,7 +315,7 @@ describe('stepUp: authorization request', () => {
             org_code: 'org_other',
             login_hint: 'user@example.com',
             lang: 'fr',
-            audience: 'a,b'
+            audience: 'a b'
         });
     });
 
@@ -335,7 +339,8 @@ describe('stepUp: rejected before a browser opens', () => {
         ['no acr or maxAge', {}],
         ['null acr and maxAge', { acr: null, maxAge: null }],
         ['unknown acr', { acr: 'otp' }],
-        ['acr in another case', { acr: 'MFA' }],
+        ['acr list', { acr: 'mfa phr' }],
+        ['non-string acr', { acr: 1 }],
         ['negative maxAge', { maxAge: -1 }],
         ['fractional maxAge', { maxAge: 1.5 }],
         ['string maxAge', { maxAge: '300' }],
@@ -520,7 +525,101 @@ describe('stepUp: success', () => {
         );
     });
 
-    test('allows 30 seconds of clock skew on auth_time', async () => {
+    test('acr is case-insensitive, and one requirement object works for both calls', async () => {
+        signIn();
+        const sdk = createSdk();
+        const requirement = { acr: 'MFA', maxAge: 300 };
+
+        await expect(sdk.stepUp(requirement)).resolves.not.toBeNull();
+        expect(lastAuthorizeParams().acr_values).toBe('mfa');
+        await expect(sdk.hasAuthenticationContext(requirement)).resolves.toBe(
+            true
+        );
+    });
+
+    test('accepts auth_time from a Kinde clock well ahead of the device', async () => {
+        signIn();
+        const sdk = createSdk();
+        tokenEndpoint = async () =>
+            jsonResponse(
+                stepUpTokens(SUPPORTED, {
+                    idClaims: { auth_time: nowSeconds() + 600 }
+                })
+            );
+
+        await expect(sdk.stepUp({ maxAge: 60 })).resolves.not.toBeNull();
+        // ...and a check straight afterwards agrees.
+        await expect(
+            sdk.hasAuthenticationContext({ maxAge: 60 })
+        ).resolves.toBe(true);
+    });
+
+    test.each([
+        ['maxAge 300, 20 s past the limit', 300, -320, true],
+        ['maxAge 300, 40 s past the limit', 300, -340, false],
+        ['maxAge 0, 25 s before the step-up', 0, -25, true],
+        ['maxAge 0, 35 s before the step-up', 0, -35, false]
+    ])(
+        'allows 30 seconds of clock skew on auth_time (%s)',
+        async (_name, maxAge, offset, accepted) => {
+            signIn();
+            const sdk = createSdk();
+            tokenEndpoint = async () =>
+                jsonResponse(
+                    stepUpTokens(SUPPORTED, {
+                        idClaims: { auth_time: nowSeconds() + offset }
+                    })
+                );
+
+            const result = sdk.stepUp({ maxAge });
+
+            if (accepted) {
+                await expect(result).resolves.not.toBeNull();
+                if (maxAge > 0) {
+                    // hasAuthenticationContext applies the same rule.
+                    await expect(
+                        sdk.hasAuthenticationContext({ maxAge })
+                    ).resolves.toBe(true);
+                }
+            } else {
+                await expect(result).rejects.toMatchObject({
+                    code: 'token_validation_failed'
+                });
+            }
+        }
+    );
+
+    test('a blank orgCode keeps the current organization', async () => {
+        signIn();
+        const sdk = createSdk();
+
+        await expect(
+            sdk.stepUp({ acr: 'mfa', orgCode: '  ', loginHint: '' })
+        ).resolves.not.toBeNull();
+        expect(lastAuthorizeParams().org_code).toBe(ORG);
+        expect(lastAuthorizeParams()).not.toHaveProperty('login_hint');
+    });
+
+    test('ignores iosCustomBrowser, which cannot report a cancel', async () => {
+        signIn();
+        const sdk = createSdk();
+
+        await sdk.stepUp({ acr: 'mfa' }, { iosCustomBrowser: 'chrome' });
+
+        expect(authorize.mock.calls[0][0].iosCustomBrowser).toBeUndefined();
+    });
+
+    test('stays in a different organization when one is requested', async () => {
+        signIn();
+        const sdk = createSdk();
+
+        await expect(
+            sdk.stepUp({ acr: 'mfa', orgCode: 'org_other' })
+        ).resolves.not.toBeNull();
+        expect(lastAuthorizeParams().org_code).toBe('org_other');
+    });
+
+    test('accepts an auth_time slightly ahead of the device clock', async () => {
         signIn();
         const sdk = createSdk();
         tokenEndpoint = async () =>
@@ -616,7 +715,7 @@ describe('stepUp: the stored session is unchanged', () => {
         expect(authorize).toHaveBeenCalledTimes(1);
     });
 
-    test('on the generic iOS error, keeping its code and description', async () => {
+    test('on a generic native error with no OAuth details, keeping its code and description', async () => {
         const before = signIn();
         rejectAuthorize(
             nativeError(
@@ -733,9 +832,14 @@ describe('stepUp: the stored session is unchanged', () => {
             { maxAge: 0 }
         ],
         [
-            'auth_time too far in the future',
-            { idClaims: { auth_time: nowSeconds() + 600 } },
-            { maxAge: 300 }
+            'an access token for another organization',
+            { accessClaims: { org_code: 'org_other' } },
+            { acr: 'mfa' }
+        ],
+        [
+            'an access token without the requested organization',
+            { accessClaims: { org_code: undefined } },
+            { acr: 'mfa' }
         ],
         ['missing ID token', { id_token: undefined }, { acr: 'mfa' }],
         ['missing access token', { access_token: undefined }, { acr: 'mfa' }],
@@ -756,6 +860,48 @@ describe('stepUp: the stored session is unchanged', () => {
         expect(Keychain.resetGenericPassword).not.toHaveBeenCalled();
     });
 
+    test('when saving and restoring both fail, the old refresh token keeps working', async () => {
+        const before = signIn();
+        Keychain.setGenericPassword
+            .mockImplementationOnce(async () => false)
+            .mockImplementationOnce(async () => false);
+        const sdk = createSdk();
+
+        await expect(sdk.stepUp({ acr: 'mfa' })).rejects.toMatchObject({
+            code: 'token_persistence_failed'
+        });
+        expect(mockKeychain.password).toBe(before);
+
+        // A later refresh with the old refresh token is saved, not discarded.
+        const refreshed = {
+            ...sessionTokens({ refreshToken: 'refresh_rotated' }),
+            access_token: jwt({ sub: SUB, exp: nowSeconds() + 3600 })
+        };
+        tokenEndpoint = async () => jsonResponse(refreshed);
+        await expect(sdk.forceTokenRefresh()).resolves.toEqual(refreshed);
+        expect(storedTokens()).toEqual(refreshed);
+    });
+
+    test('when the step-up write lands but its read-back fails, the step-up succeeds', async () => {
+        signIn();
+        Keychain.setGenericPassword
+            .mockImplementationOnce(async (_username, password) => {
+                mockKeychain.password = password;
+                Keychain.getGenericPassword.mockImplementationOnce(async () => {
+                    throw new Error('Keystore read failed');
+                });
+                return true;
+            })
+            // The restore of the previous session fails too.
+            .mockImplementationOnce(async () => false);
+        const sdk = createSdk();
+
+        const tokens = await sdk.stepUp({ acr: 'mfa' });
+
+        expect(tokens.refresh_token).toBe('refresh_stepped_up');
+        expect(storedTokens()).toEqual(tokens);
+    });
+
     test('when saving fails, the previous tokens are put back', async () => {
         const before = signIn();
         Keychain.setGenericPassword.mockImplementationOnce(async () => false);
@@ -765,6 +911,256 @@ describe('stepUp: the stored session is unchanged', () => {
             code: 'token_persistence_failed'
         });
         expect(mockKeychain.password).toBe(before);
+    });
+});
+
+// Error shapes as react-native-app-auth delivers them to JS (8.4.1 to 9.1.0,
+// React Native 0.73 bridge and 0.89 bridgeless).
+const iosError = ({
+    code = 'authentication_failed',
+    message,
+    domain,
+    userInfo
+}) => Object.assign(new Error(message), { code, domain, userInfo });
+/** Stands for "the state this request sent"; filled in when authorize() rejects. */
+const SENT_STATE = 'SENT_STATE';
+const iosOAuthError = (
+    error,
+    description,
+    { state = SENT_STATE, code = 'authentication_failed' } = {}
+) =>
+    iosError({
+        code,
+        message: description,
+        domain: 'org.openid.appauth.oauth_authorization',
+        userInfo: {
+            OIDOAuthErrorResponseErrorKey: {
+                error,
+                error_description: description,
+                state
+            },
+            NSLocalizedDescription: `${error}: ${description}`
+        }
+    });
+const iosCancel = (message, underlyingCode = '1') =>
+    iosError({
+        message,
+        domain: 'org.openid.appauth.general',
+        userInfo: {
+            NSUnderlyingError: {
+                code: underlyingCode,
+                message: 'underlying error',
+                domain: 'com.apple.AuthenticationServices.WebAuthenticationSession',
+                userInfo: null
+            },
+            nativeError: 'The operation couldn’t be completed.'
+        }
+    });
+const androidError = (code, message) =>
+    Object.assign(new Error(message), { code, userInfo: null });
+/** Makes authorize() reject with `error`, echoing the sent state like Kinde does. */
+const rejectAuthorizeWith = (error) =>
+    authorize.mockImplementation(async (config) => {
+        const response = error.userInfo?.OIDOAuthErrorResponseErrorKey;
+        if (response?.state === SENT_STATE) {
+            response.state = config.additionalParameters?.state;
+        }
+        throw error;
+    });
+
+describe('stepUp: errors are classified from the native structure', () => {
+    const failWith = rejectAuthorizeWith;
+
+    test.each([
+        [
+            'iOS unmet_authentication_requirements',
+            iosOAuthError(
+                'unmet_authentication_requirements',
+                'The requested authentication context could not be met'
+            ),
+            UnmetAuthenticationRequirementsError,
+            SENT_STATE
+        ],
+        [
+            'iOS login_required',
+            iosOAuthError('login_required', 'User authentication is required'),
+            LoginRequiredError,
+            SENT_STATE
+        ],
+        [
+            'Android unmet_authentication_requirements without a description',
+            androidError(
+                'unmet_authentication_requirements',
+                'unmet_authentication_requirements'
+            ),
+            UnmetAuthenticationRequirementsError,
+            ''
+        ],
+        [
+            'iOS error whose description mentions cancelling',
+            iosOAuthError(
+                'unmet_authentication_requirements',
+                'The user cancelled passkey setup'
+            ),
+            UnmetAuthenticationRequirementsError,
+            SENT_STATE
+        ]
+    ])('%s', async (_name, error, ErrorClass, state) => {
+        const before = signIn();
+        failWith(error);
+        const sdk = createSdk();
+
+        const rejection = await sdk
+            .stepUp({ acr: 'mfa', maxAge: 60 })
+            .catch((e) => e);
+
+        expect(rejection).toBeInstanceOf(ErrorClass);
+        expect(rejection.errorDescription).toBe(
+            error.userInfo?.OIDOAuthErrorResponseErrorKey?.error_description ??
+                error.message
+        );
+        expect(rejection.state).toBe(
+            state === SENT_STATE ? lastAuthorizeParams().state : state
+        );
+        expect(rejection.acr).toBe('mfa');
+        expect(rejection.maxAge).toBe(60);
+        expect(mockKeychain.password).toBe(before);
+    });
+
+    test.each([
+        [
+            'iOS',
+            iosOAuthError('access_denied', 'Request was cancelled by policy', {
+                code: 'access_denied'
+            }),
+            'access_denied'
+        ],
+        [
+            'Android',
+            androidError('access_denied', 'Request was cancelled by policy'),
+            'access_denied'
+        ],
+        [
+            'iOS without userInfo',
+            iosError({
+                message:
+                    'The requested authentication context could not be met',
+                domain: 'org.openid.appauth.oauth_authorization',
+                userInfo: null
+            }),
+            null
+        ]
+    ])(
+        'other OAuth errors reject with their code, never as a cancel (%s)',
+        async (_name, error, oauthError) => {
+            signIn();
+            failWith(error);
+            const sdk = createSdk();
+
+            const rejection = await sdk.stepUp({ acr: 'mfa' }).catch((e) => e);
+
+            expect(rejection).toBeInstanceOf(StepUpError);
+            expect(rejection.code).toBe('authorization_failed');
+            expect(rejection.oauthError).toBe(oauthError);
+            expect(rejection).not.toBeInstanceOf(
+                UnmetAuthenticationRequirementsError
+            );
+        }
+    );
+
+    test('an iOS error redirect for a different request is not treated as final', async () => {
+        signIn();
+        rejectAuthorizeWith(
+            iosOAuthError(
+                'unmet_authentication_requirements',
+                'The requested authentication context could not be met',
+                { state: 'another_request' }
+            )
+        );
+        const sdk = createSdk();
+
+        const rejection = await sdk.stepUp({ acr: 'mfa' }).catch((e) => e);
+
+        expect(rejection).not.toBeInstanceOf(
+            UnmetAuthenticationRequirementsError
+        );
+        expect(rejection).toMatchObject({
+            code: 'authorization_failed',
+            oauthError: 'unmet_authentication_requirements'
+        });
+    });
+
+    test('an iOS state mismatch raised by AppAuth is not a Kinde error', async () => {
+        signIn();
+        rejectAuthorizeWith(
+            iosError({
+                message: 'State mismatch, expecting abc but got xyz',
+                domain: 'org.openid.appauth.oauth_authorization',
+                userInfo: {
+                    code: 'abc',
+                    state: 'xyz',
+                    NSLocalizedDescription:
+                        'State mismatch, expecting abc but got xyz'
+                }
+            })
+        );
+        const sdk = createSdk();
+
+        await expect(sdk.stepUp({ acr: 'mfa' })).rejects.toMatchObject({
+            code: 'authorization_failed',
+            oauthError: null
+        });
+    });
+
+    test.each([
+        [
+            'iOS in English',
+            iosCancel(
+                'The operation couldn’t be completed. (org.openid.appauth.general error -3.)'
+            )
+        ],
+        [
+            'iOS in German',
+            iosCancel(
+                'Der Vorgang konnte nicht abgeschlossen werden. (org.openid.appauth.general-Fehler -3.)'
+            )
+        ],
+        ['Android', androidError('authentication_error', 'User cancelled flow')]
+    ])('a user cancel resolves null (%s)', async (_name, error) => {
+        const before = signIn();
+        failWith(error);
+        const sdk = createSdk();
+
+        await expect(sdk.stepUp({ acr: 'mfa' })).resolves.toBeNull();
+        expect(mockKeychain.password).toBe(before);
+    });
+
+    test.each([
+        [
+            'iOS presentation context problem',
+            iosCancel('The operation couldn’t be completed.', '2')
+        ],
+        [
+            'Android programmatic cancel',
+            androidError(
+                'authentication_error',
+                'Flow cancelled programmatically'
+            )
+        ],
+        [
+            'Android browser not found',
+            androidError('browser_not_found', 'No browser available')
+        ]
+    ])('other native failures reject (%s)', async (_name, error) => {
+        signIn();
+        failWith(error);
+        const sdk = createSdk();
+
+        await expect(sdk.stepUp({ acr: 'mfa' })).rejects.toMatchObject({
+            code: 'authorization_failed',
+            oauthError: null,
+            nativeCode: error.code
+        });
     });
 });
 
@@ -793,6 +1189,106 @@ describe('stepUp: the session changes part-way', () => {
             await Storage.clearAll();
             return jsonResponse(stepUpTokens(SUPPORTED));
         };
+
+        await expect(sdk.stepUp({ acr: 'mfa' })).rejects.toMatchObject({
+            code: 'session_changed'
+        });
+        expect(mockKeychain.password).toBeNull();
+    });
+
+    test('logout while the tokens are being saved: no restore, nothing left behind', async () => {
+        signIn();
+        const sdk = createSdk();
+        // The write lands, then logout clears storage before the read-back.
+        Keychain.setGenericPassword.mockImplementationOnce(
+            async (_username, password) => {
+                mockKeychain.password = password;
+                await sdk.cleanUp();
+                return true;
+            }
+        );
+
+        await expect(sdk.stepUp({ acr: 'mfa' })).rejects.toMatchObject({
+            code: 'session_changed'
+        });
+        expect(mockKeychain.password).toBeNull();
+        // The previous session was not written back.
+        expect(Keychain.setGenericPassword).toHaveBeenCalledTimes(1);
+    });
+
+    test('logout during the restore of the previous session: nothing is put back', async () => {
+        signIn();
+        const sdk = createSdk();
+        Keychain.setGenericPassword
+            .mockImplementationOnce(async () => false)
+            .mockImplementationOnce(async (_username, password) => {
+                await Storage.clearAll();
+                mockKeychain.password = password;
+                return true;
+            });
+
+        await expect(sdk.stepUp({ acr: 'mfa' })).rejects.toMatchObject({
+            code: 'session_changed'
+        });
+        expect(mockKeychain.password).toBeNull();
+    });
+
+    test('logout during a restore that then fails: nothing is left behind', async () => {
+        signIn();
+        const sdk = createSdk();
+        Keychain.setGenericPassword
+            .mockImplementationOnce(async () => false)
+            .mockImplementationOnce(async (_username, password) => {
+                await Storage.clearAll();
+                mockKeychain.password = password;
+                Keychain.getGenericPassword.mockImplementationOnce(async () => {
+                    throw new Error('Keystore read failed');
+                });
+                return true;
+            });
+
+        await expect(sdk.stepUp({ acr: 'mfa' })).rejects.toMatchObject({
+            code: 'session_changed'
+        });
+        expect(mockKeychain.password).toBeNull();
+    });
+
+    test('logout while the save reads the current session is noticed', async () => {
+        signIn();
+        const sdk = createSdk();
+        // Reads: 1. stepUp() checks the session; 2. the save re-reads it.
+        Keychain.getGenericPassword
+            .mockImplementationOnce(async () => ({
+                username: 'kinde',
+                password: mockKeychain.password
+            }))
+            .mockImplementationOnce(async () => {
+                const current = {
+                    username: 'kinde',
+                    password: mockKeychain.password
+                };
+                // Logout starts after the value was read.
+                Storage.clearAll();
+                return current;
+            });
+
+        await expect(sdk.stepUp({ acr: 'mfa' })).rejects.toMatchObject({
+            code: 'session_changed'
+        });
+        await flush();
+        expect(mockKeychain.password).toBeNull();
+    });
+
+    test('logout that clears storage just before the write lands: the write is undone', async () => {
+        signIn();
+        const sdk = createSdk();
+        Keychain.setGenericPassword.mockImplementationOnce(
+            async (_username, password) => {
+                await Storage.clearAll();
+                mockKeychain.password = password;
+                return true;
+            }
+        );
 
         await expect(sdk.stepUp({ acr: 'mfa' })).rejects.toMatchObject({
             code: 'session_changed'
@@ -1015,7 +1511,7 @@ describe('authentication context', () => {
         ).resolves.toBe(true);
     });
 
-    test('allows 30 seconds of clock skew, not more', async () => {
+    test('uses the same clock rule as stepUp: 30 s of skew on age, any amount ahead', async () => {
         const sdk = createSdk();
 
         signIn(sessionTokens({ idClaims: { auth_time: nowSeconds() + 25 } }));
@@ -1023,7 +1519,17 @@ describe('authentication context', () => {
             true
         );
 
-        signIn(sessionTokens({ idClaims: { auth_time: nowSeconds() + 120 } }));
+        signIn(sessionTokens({ idClaims: { auth_time: nowSeconds() + 900 } }));
+        await expect(sdk.hasAuthenticationContext({ maxAge: 0 })).resolves.toBe(
+            true
+        );
+
+        signIn(sessionTokens({ idClaims: { auth_time: nowSeconds() - 620 } }));
+        await expect(
+            sdk.hasAuthenticationContext({ maxAge: 600 })
+        ).resolves.toBe(true);
+
+        signIn(sessionTokens({ idClaims: { auth_time: nowSeconds() - 640 } }));
         await expect(
             sdk.hasAuthenticationContext({ maxAge: 600 })
         ).resolves.toBe(false);
@@ -1069,6 +1575,108 @@ describe('authentication context', () => {
             false
         );
         await expect(createSdk(FAILING).isStepUpSupported()).rejects.toThrow();
+    });
+});
+
+describe('login after a native error', () => {
+    const failWith = rejectAuthorizeWith;
+
+    test.each([
+        [
+            'Android',
+            androidError(
+                'unmet_authentication_requirements',
+                'The requested authentication context could not be met'
+            )
+        ],
+        [
+            'iOS',
+            iosOAuthError(
+                'unmet_authentication_requirements',
+                'The requested authentication context could not be met'
+            )
+        ]
+    ])(
+        'does not send the user through Kinde again after an OAuth error (%s)',
+        async (_name, error) => {
+            failWith(error);
+            const sdk = createSdk();
+
+            await expect(sdk.login({ acrValues: ['mfa'] })).resolves.toBeNull();
+            expect(authorize).toHaveBeenCalledTimes(1);
+            expect(Linking.canOpenURL).not.toHaveBeenCalled();
+            expect(Linking.openURL).not.toHaveBeenCalled();
+        }
+    );
+
+    test('does not fall back after an iOS OAuth error whose userInfo was dropped', async () => {
+        failWith(
+            iosError({
+                message:
+                    'The requested authentication context could not be met',
+                domain: 'org.openid.appauth.oauth_authorization',
+                userInfo: null
+            })
+        );
+        const sdk = createSdk();
+
+        await expect(sdk.login()).resolves.toBeNull();
+        expect(Linking.canOpenURL).not.toHaveBeenCalled();
+    });
+
+    test('still falls back after an iOS state mismatch raised by AppAuth', async () => {
+        failWith(
+            iosError({
+                message: 'State mismatch, expecting abc but got xyz',
+                domain: 'org.openid.appauth.oauth_authorization',
+                userInfo: { code: 'abc', state: 'xyz' }
+            })
+        );
+        Linking.canOpenURL.mockResolvedValueOnce(false);
+        const sdk = createSdk();
+
+        await expect(sdk.login()).resolves.toBeNull();
+        expect(Linking.canOpenURL).toHaveBeenCalledTimes(1);
+    });
+
+    test('an error after authorize() (keychain) keeps its previous handling', async () => {
+        authorize.mockImplementation(async () => ({
+            authorizationCode: 'login_code',
+            codeVerifier: 'login_verifier'
+        }));
+        tokenEndpoint = async () => jsonResponse(sessionTokens());
+        Keychain.setGenericPassword.mockImplementationOnce(async () => {
+            throw Object.assign(new Error('Could not encrypt data'), {
+                code: 'E_CRYPTO_FAILED'
+            });
+        });
+        Linking.canOpenURL.mockResolvedValueOnce(false);
+        const sdk = createSdk();
+
+        await expect(sdk.login()).resolves.toBeNull();
+        // Not mistaken for an OAuth error: the fallback is still tried, as before.
+        expect(Linking.canOpenURL).toHaveBeenCalledTimes(1);
+    });
+
+    test('a non-English iOS cancel resolves null without the fallback', async () => {
+        failWith(
+            iosCancel(
+                'Der Vorgang konnte nicht abgeschlossen werden. (org.openid.appauth.general-Fehler -3.)'
+            )
+        );
+        const sdk = createSdk();
+
+        await expect(sdk.login()).resolves.toBeNull();
+        expect(Linking.canOpenURL).not.toHaveBeenCalled();
+    });
+
+    test('still falls back to the system browser when the native module fails', async () => {
+        failWith(new TypeError("Cannot read property 'authorize' of null"));
+        Linking.canOpenURL.mockResolvedValueOnce(false);
+        const sdk = createSdk();
+
+        await expect(sdk.login()).resolves.toBeNull();
+        expect(Linking.canOpenURL).toHaveBeenCalledTimes(1);
     });
 });
 

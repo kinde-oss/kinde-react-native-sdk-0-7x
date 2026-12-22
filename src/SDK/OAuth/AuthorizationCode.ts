@@ -8,6 +8,7 @@ import {
     isAdditionalParameters,
     isLikelyUserCancelled
 } from '../Utils';
+import { isUserCancellation, readOAuthError } from './authorizeErrors';
 import {
     AuthBrowserOptions,
     IOSCustomBrowser,
@@ -170,6 +171,8 @@ export type StepUpAuthorization = {
     acr: AcrValue | null;
     /** The `max_age` sent, or `null` when none was sent. */
     maxAge: number | null;
+    /** The `org_code` sent, or `null` when none was sent. */
+    orgCode: string | null;
     /** When the request started, in seconds since the epoch. */
     startedAt: number;
 };
@@ -263,6 +266,10 @@ class AuthorizationCode {
         // This ensures we don't accidentally use an old verifier if something goes wrong.
         Storage.setCodeVerifier('');
 
+        // Only a rejection from authorize() is classified as a cancel or an
+        // OAuth error; failures after it (token exchange, storage) keep their
+        // previous handling.
+        let authorizeSettled = false;
         try {
             const result = await authorize({
                 clientId: kindeSDK.clientId,
@@ -280,6 +287,7 @@ class AuthorizationCode {
                 skipCodeExchange: true,
                 ...browserOptions
             });
+            authorizeSettled = true;
 
             if (!result.authorizationCode) {
                 throw new Error(
@@ -299,14 +307,33 @@ class AuthorizationCode {
             );
         } catch (error: any) {
             // Keep parity with previous behavior: cancel/dismiss should resolve null.
-            if (isLikelyUserCancelled(error)) {
+            if (
+                authorizeSettled
+                    ? isLikelyUserCancelled(error)
+                    : isUserCancellation(error)
+            ) {
                 const message = error?.message ?? String(error);
                 console.warn('Authentication cancelled or failed.', message);
                 return null;
             }
 
+            // Kinde answered with an OAuth error (for example
+            // unmet_authentication_requirements for acrValues). That is a final
+            // answer: sending the same request through the system browser would
+            // only get the same error.
+            const oauthError = authorizeSettled ? null : readOAuthError(error);
+            if (oauthError) {
+                console.warn(
+                    'Authentication failed.',
+                    oauthError.error ?? '',
+                    oauthError.errorDescription
+                );
+                return null;
+            }
+
             // Fallback path: This triggers when react-native-app-auth throws a non-cancellation
-            // error (e.g., native module not linked, ASWebAuthenticationSession unavailable, etc.).
+            // error that did not come from Kinde (e.g., native module not linked,
+            // ASWebAuthenticationSession unavailable, etc.).
             // Opens the auth URL in the system browser and waits for the redirect back via Linking.
             // This helps keep apps working even if AppAuth native integration isn't complete.
             try {
@@ -397,13 +424,15 @@ class AuthorizationCode {
      * asked for, as js-utils does) and has no system-browser fallback: a
      * definitive answer from Kinde must not send the user through Kinde again.
      *
-     * Error codes on iOS: `react-native-app-auth` only maps the standard OAuth
-     * error codes there, so `unmet_authentication_requirements` and
-     * `login_required` arrive as a generic code (such as `authentication_failed`)
-     * with only the description. Those become a `StepUpError` with code
-     * `authorization_failed` that keeps the native code and description; the
-     * type is never guessed from the description. On Android the OAuth code is
-     * passed through, so they become the matching js-utils error.
+     * Errors are classified from the native error's structure, never from
+     * Kinde's description (see `authorizeErrors.ts`; AppAuth's own fixed
+     * messages are used only where there is no other signal). On Android the OAuth code is the
+     * error's `code`. On iOS `react-native-app-auth` reports a generic code
+     * (such as `authentication_failed`), and Kinde's code is read from
+     * `userInfo.OIDOAuthErrorResponseErrorKey`. If a runtime ever drops that
+     * userInfo, the error becomes a `StepUpError` (`authorization_failed`) that
+     * keeps the native code and description; its type is never guessed from
+     * the description.
      *
      * @returns The authorization code and what is needed to check the tokens
      * it gives, or `null` if the user cancelled.
@@ -413,7 +442,13 @@ class AuthorizationCode {
         request: StepUpAuthorizationRequest,
         options?: AuthBrowserOptions
     ): Promise<StepUpAuthorization | null> {
-        const browserOptions = resolveBrowserOptions(options);
+        // A custom iOS browser app gives no callback when the user abandons it,
+        // so the step-up could never settle. Step-up always uses the system
+        // authentication session, which reports a cancel.
+        const browserOptions = {
+            ...resolveBrowserOptions(options),
+            iosCustomBrowser: undefined
+        };
 
         let supported: boolean;
         try {
@@ -436,9 +471,13 @@ class AuthorizationCode {
         }
 
         const nonce = generateRandomString();
+        // Our own state, so an iOS error redirect can be tied to this request
+        // (AppAuth does not check state on error redirects).
+        const state = generateRandomString();
         const additionalParameters: Record<string, string> = {
             supports_reauth: 'true',
-            nonce
+            nonce,
+            state
         };
         let sentAcr: AcrValue | null = null;
         let sentMaxAge: number | null = null;
@@ -463,7 +502,7 @@ class AuthorizationCode {
             additionalParameters.lang = String(request.lang);
         if (request.audience !== undefined)
             additionalParameters.audience = Array.isArray(request.audience)
-                ? request.audience.join(',')
+                ? request.audience.join(' ')
                 : String(request.audience);
 
         // react-native-app-auth reads the same module; without it, authorize() throws.
@@ -495,31 +534,49 @@ class AuthorizationCode {
         } catch (error: any) {
             const nativeCode =
                 typeof error?.code === 'string' ? error.code : null;
+            const oauthError = readOAuthError(error);
             const description =
-                typeof error?.message === 'string'
+                oauthError?.errorDescription ??
+                (typeof error?.message === 'string'
                     ? error.message
-                    : String(error);
-            // react-native-app-auth checks `state` natively and does not return it.
-            const details = {
-                errorDescription: description,
-                state: '',
-                acr: request.acr ?? null,
-                maxAge: request.maxAge ?? null
-            };
-            if (nativeCode === 'unmet_authentication_requirements') {
-                throw new UnmetAuthenticationRequirementsError(details);
-            }
-            if (nativeCode === 'login_required') {
-                throw new LoginRequiredError(details);
-            }
-            if (isLikelyUserCancelled(error)) {
+                    : String(error));
+
+            // Native AppAuth checks `state` only on success redirects. On iOS the
+            // error's state is available and must match ours; Android does not
+            // keep it, so there an error redirect cannot be tied to this request.
+            const unrelated =
+                oauthError !== null &&
+                oauthError.state !== null &&
+                oauthError.state !== state;
+            if (oauthError && !unrelated) {
+                const details = {
+                    errorDescription: description,
+                    state: oauthError.state ?? '',
+                    acr: request.acr ?? null,
+                    maxAge: request.maxAge ?? null
+                };
+                if (oauthError.error === 'unmet_authentication_requirements') {
+                    throw new UnmetAuthenticationRequirementsError(details);
+                }
+                if (oauthError.error === 'login_required') {
+                    throw new LoginRequiredError(details);
+                }
+            } else if (isUserCancellation(error)) {
                 console.warn('Step-up cancelled.', description);
                 return null;
             }
+
             throw new StepUpError(
                 'authorization_failed',
-                `Step-up authorization failed: ${description}`,
-                { errorDescription: description, nativeCode, cause: error }
+                unrelated
+                    ? `Step-up received an error redirect for a different request: ${description}`
+                    : `Step-up authorization failed: ${description}`,
+                {
+                    errorDescription: description,
+                    nativeCode,
+                    oauthError: oauthError?.error ?? null,
+                    cause: error
+                }
             );
         }
 
@@ -536,6 +593,7 @@ class AuthorizationCode {
             nonce,
             acr: sentAcr,
             maxAge: sentMaxAge,
+            orgCode: additionalParameters.org_code ?? null,
             startedAt
         };
     }

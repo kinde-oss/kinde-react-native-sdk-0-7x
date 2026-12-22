@@ -24,6 +24,7 @@ import { FLAG_TYPE } from './constants';
 import { AuthBrowserOptions } from '../types/Auth';
 import { Linking } from 'react-native';
 import {
+    AcrValue,
     AuthenticationContext,
     AuthenticationContextRequirement,
     generatePortalUrl,
@@ -70,6 +71,43 @@ const issuerMatches = (claim: unknown, issuer: string) =>
     typeof claim === 'string' &&
     claim !== '' &&
     normalizeIssuer(claim) === normalizeIssuer(issuer);
+
+/**
+ * Validates and normalises an `acr`/`maxAge` pair the same way for `stepUp`
+ * and `hasAuthenticationContext`. `acr` is case-insensitive (as in js-utils);
+ * `null` means "not set".
+ * @throws {Error} with a message naming the bad value.
+ */
+const normalizeRequirement = (requirement: {
+    acr?: unknown;
+    maxAge?: unknown;
+}): { acr?: AcrValue; maxAge?: number } => {
+    const rawAcr = requirement.acr ?? undefined;
+    const maxAge = requirement.maxAge ?? undefined;
+
+    let acr: AcrValue | undefined;
+    if (rawAcr !== undefined) {
+        const lower =
+            typeof rawAcr === 'string' ? rawAcr.trim().toLowerCase() : '';
+        if (lower !== 'mfa' && lower !== 'phr') {
+            throw new Error(
+                `acr must be "mfa" or "phr". Received ${String(rawAcr)}.`
+            );
+        }
+        acr = lower;
+    }
+    if (
+        maxAge !== undefined &&
+        (typeof maxAge !== 'number' || !Number.isInteger(maxAge) || maxAge < 0)
+    ) {
+        throw new Error(
+            `maxAge must be a non-negative integer number of seconds. Received ${String(
+                maxAge
+            )}.`
+        );
+    }
+    return { acr, maxAge: maxAge as number | undefined };
+};
 
 const withTimeout = <T>(
     promise: Promise<T>,
@@ -947,8 +985,10 @@ class KindeSDK extends runtime.BaseAPI {
      * authentication without ending their session (RFC 9470), for example
      * before a sensitive action.
      *
-     * The session is replaced only on success. In every other case it is left
-     * exactly as it was.
+     * The session is replaced only on success. In every other case the new
+     * tokens are discarded and the existing session stays in place (if saving
+     * and then restoring both fail, it rejects with `token_persistence_failed`).
+     * `iosCustomBrowser` is ignored: a separate browser app cannot report a cancel.
      *
      * @param {StepUpOptions} options - `acr`, `maxAge` (at least one), and optional
      * `orgCode` (defaults to the current organization), `loginHint`, `lang` and `audience`.
@@ -1042,29 +1082,27 @@ class KindeSDK extends runtime.BaseAPI {
         if (!requirement || typeof requirement !== 'object') {
             throw new TypeError('A requirement object is required.');
         }
-        // Validates `acr` and `maxAge` the same way js-utils does; throws if invalid.
-        meetsAuthenticationContext(
-            { acr: null, amr: [], authTime: null },
-            requirement,
-            0
-        );
+        // Same validation as stepUp(), so one requirement object works for both.
+        const normalized = normalizeRequirement(requirement);
 
         const context = await this.readStoredAuthenticationContext(
-            requirement.maxAge != null
+            normalized.maxAge !== undefined
         );
         if (!context) return false;
 
         const now = Math.floor(Date.now() / 1000);
-        // js-utils rejects an auth_time even a second ahead of this clock.
+        // For maxAge > 0, the same clock rule as stepUp(): auth_time may be up
+        // to the skew older than maxAge allows, and any amount ahead of this
+        // device's clock (js-utils alone rejects an auth_time even a second in
+        // the future). For maxAge 0 this means "within the skew of now";
+        // stepUp() instead means "since this step-up started".
         const authTime =
-            context.authTime !== null &&
-            context.authTime > now &&
-            context.authTime <= now + STEP_UP_CLOCK_SKEW_SECONDS
-                ? now
-                : context.authTime;
+            context.authTime === null
+                ? null
+                : Math.min(context.authTime + STEP_UP_CLOCK_SKEW_SECONDS, now);
         return meetsAuthenticationContext(
             { ...context, authTime },
-            requirement,
+            normalized,
             now
         );
     }
@@ -1093,28 +1131,15 @@ class KindeSDK extends runtime.BaseAPI {
         if (!options || typeof options !== 'object') {
             throw invalid('stepUp requires an options object.');
         }
-        const acr = options.acr ?? undefined;
-        const maxAge = options.maxAge ?? undefined;
-
+        let acr: AcrValue | undefined;
+        let maxAge: number | undefined;
+        try {
+            ({ acr, maxAge } = normalizeRequirement(options));
+        } catch (error: any) {
+            throw invalid(error.message);
+        }
         if (acr === undefined && maxAge === undefined) {
             throw invalid('stepUp requires acr or maxAge.');
-        }
-        if (acr !== undefined && acr !== 'mfa' && acr !== 'phr') {
-            throw invalid(
-                `acr must be "mfa" or "phr". Received ${String(acr)}.`
-            );
-        }
-        if (
-            maxAge !== undefined &&
-            (typeof maxAge !== 'number' ||
-                !Number.isInteger(maxAge) ||
-                maxAge < 0)
-        ) {
-            throw invalid(
-                `maxAge must be a non-negative integer number of seconds. Received ${String(
-                    maxAge
-                )}.`
-            );
         }
         for (const key of ['orgCode', 'loginHint', 'lang'] as const) {
             const value = options[key];
@@ -1137,10 +1162,16 @@ class KindeSDK extends runtime.BaseAPI {
         return {
             acr,
             maxAge,
-            orgCode: options.orgCode ?? undefined,
-            loginHint: options.loginHint ?? undefined,
-            lang: options.lang ?? undefined,
-            audience: audience ?? undefined
+            // Blank values mean "not set", so the current organization is kept.
+            orgCode: options.orgCode?.trim() || undefined,
+            loginHint: options.loginHint?.trim() || undefined,
+            lang: options.lang?.trim() || undefined,
+            audience:
+                (Array.isArray(audience)
+                    ? audience.length
+                        ? audience
+                        : undefined
+                    : audience?.trim()) || undefined
         };
     }
 
@@ -1294,6 +1325,15 @@ class KindeSDK extends runtime.BaseAPI {
             );
         }
 
+        if (authorization.orgCode !== null) {
+            const orgCode = decodeClaims(tokens.access_token)?.['org_code'];
+            if (orgCode !== authorization.orgCode) {
+                throw invalid(
+                    'Step-up access token is for a different organization than the one requested.'
+                );
+            }
+        }
+
         if (authorization.acr) {
             const context = readAuthenticationContext({ idToken: claims });
             if (
@@ -1316,11 +1356,14 @@ class KindeSDK extends runtime.BaseAPI {
                     ? authorization.startedAt
                     : now - authorization.maxAge;
             const authTime = claims['auth_time'];
+            // No upper bound: a device clock behind Kinde's makes a fresh
+            // auth_time look like the future, and the nonce already ties these
+            // tokens to this request. The lower bound uses this device's clock,
+            // so a device clock more than the skew ahead of Kinde's fails here.
             if (
                 typeof authTime !== 'number' ||
                 !Number.isFinite(authTime) ||
-                authTime < earliest - STEP_UP_CLOCK_SKEW_SECONDS ||
-                authTime > now + STEP_UP_CLOCK_SKEW_SECONDS
+                authTime < earliest - STEP_UP_CLOCK_SKEW_SECONDS
             ) {
                 throw invalid(
                     'Step-up ID token auth_time is missing or older than the requested maxAge.'
@@ -1337,6 +1380,7 @@ class KindeSDK extends runtime.BaseAPI {
     private async saveStepUpTokens(tokens: TokenResponse, subject: string) {
         await this.waitForRefreshesInFlight();
 
+        const generation = Storage.getSessionGeneration();
         const previous = await Storage.getToken();
         if (
             !previous?.access_token ||
@@ -1344,7 +1388,7 @@ class KindeSDK extends runtime.BaseAPI {
         ) {
             throw new StepUpError(
                 'session_changed',
-                'The session ended or changed during the step-up. The new tokens were discarded.'
+                'The user signed out, or another user signed in, during the step-up. The new tokens were discarded.'
             );
         }
 
@@ -1361,30 +1405,69 @@ class KindeSDK extends runtime.BaseAPI {
             KindeSDK.supersededRefreshTokens.add(replacedRefreshToken);
         }
 
-        try {
-            await Storage.setToken(tokens);
-        } catch (error: any) {
+        // If storage was cleared while saving (for example by logout()), the
+        // user signed out: whatever was written must not sign them back in.
+        const throwIfSignedOut = async () => {
+            if (Storage.getSessionGeneration() === generation) return;
             try {
-                await Storage.setToken(previous);
-                if (replacedRefreshToken) {
-                    KindeSDK.supersededRefreshTokens.delete(
-                        replacedRefreshToken
-                    );
-                }
-            } catch (restoreError) {
+                await Storage.clearAll();
+            } catch (clearError) {
                 console.error(
-                    'Could not restore the previous session after the step-up tokens failed to save.',
-                    restoreError
+                    'Could not clear the step-up tokens after the user signed out.',
+                    clearError
                 );
             }
             throw new StepUpError(
-                'token_persistence_failed',
-                `Could not save the step-up tokens: ${
-                    error?.message ?? String(error)
-                }`,
-                { cause: error }
+                'session_changed',
+                'The user signed out while the step-up tokens were being saved. The new tokens were discarded.'
+            );
+        };
+
+        let saveError: any = null;
+        try {
+            await Storage.setToken(tokens);
+        } catch (error) {
+            saveError = error;
+        }
+        await throwIfSignedOut();
+        if (!saveError) return;
+
+        let restoreError: unknown = null;
+        try {
+            await Storage.setToken(previous);
+        } catch (error) {
+            restoreError = error;
+        }
+        await throwIfSignedOut();
+
+        // Decide from what storage holds, not from which write threw: a write
+        // can land and then fail its read-back.
+        let stored: TokenResponse | null = null;
+        try {
+            stored = await Storage.getToken();
+        } catch (_) {}
+        if (stored?.access_token === tokens.access_token) {
+            // The step-up tokens were saved after all.
+            return;
+        }
+        // The old session is still in use (or storage cannot be read): its
+        // refresh token must keep working, or the next refresh signs the user out.
+        if (replacedRefreshToken) {
+            KindeSDK.supersededRefreshTokens.delete(replacedRefreshToken);
+        }
+        if (restoreError) {
+            console.error(
+                'Could not restore the previous session after the step-up tokens failed to save.',
+                restoreError
             );
         }
+        throw new StepUpError(
+            'token_persistence_failed',
+            `Could not save the step-up tokens: ${
+                saveError?.message ?? String(saveError)
+            }`,
+            { cause: saveError }
+        );
     }
 
     /** Lets refreshes already running finish first, for a bounded time. */
