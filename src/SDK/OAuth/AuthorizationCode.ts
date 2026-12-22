@@ -15,15 +15,19 @@ import {
     warnDeprecatedAuthBrowserOptions
 } from '../../types/Auth';
 import {
+    AcrValue,
     generateAuthUrl,
     IssuerRouteTypes,
     LoginMethodParams,
+    LoginRequiredError,
     PromptTypes,
     sanitizeUrl,
-    Scopes
+    Scopes,
+    UnmetAuthenticationRequirementsError
 } from '@kinde/js-utils';
 import { authorize } from 'react-native-app-auth';
-import { Linking } from 'react-native';
+import { Linking, NativeModules } from 'react-native';
+import { StepUpError } from '../../common/exceptions/step-up.exception';
 
 /** Timeout for waiting for redirect URL in fallback auth flow (2 minutes) */
 const REDIRECT_TIMEOUT_MS = 2 * 60 * 1000;
@@ -95,8 +99,79 @@ const toAdditionalParameters = (
         out.pricing_table_key = String(params.pricingTableKey);
     if (params.invitationCode !== undefined)
         out.invitation_code = String(params.invitationCode);
+    if (params.acrValues !== undefined)
+        out.acr_values = Array.isArray(params.acrValues)
+            ? params.acrValues.join(' ')
+            : String(params.acrValues);
+    // `0` is a meaningful value ("authenticate again now"), so only skip undefined.
+    if (params.maxAge !== undefined) out.max_age = String(params.maxAge);
 
     return out;
+};
+
+type ResolvedBrowserOptions = {
+    iosPrefersEphemeralSession: boolean;
+    iosCustomBrowser: IOSCustomBrowser | undefined;
+    androidAllowCustomBrowsers: AndroidCustomBrowser[] | undefined;
+};
+
+/**
+ * Maps the SDK's browser options to the ones `react-native-app-auth` accepts,
+ * warning once about deprecated options.
+ */
+const resolveBrowserOptions = (
+    options?: AuthBrowserOptions
+): ResolvedBrowserOptions => {
+    // Warn about deprecated options (once per session)
+    warnDeprecatedAuthBrowserOptions(options);
+
+    const iosPrefersEphemeralSession =
+        options?.iosPrefersEphemeralSession ?? options?.ephemeralWebSession;
+
+    const iosCustomBrowser: IOSCustomBrowser | undefined =
+        options?.iosCustomBrowser &&
+        isIOSCustomBrowser(options.iosCustomBrowser)
+            ? options.iosCustomBrowser
+            : undefined;
+
+    const androidAllowCustomBrowsers: AndroidCustomBrowser[] | undefined =
+        options?.androidAllowCustomBrowsers?.filter(isAndroidCustomBrowser);
+
+    return {
+        iosPrefersEphemeralSession:
+            iosPrefersEphemeralSession === undefined
+                ? false
+                : Boolean(iosPrefersEphemeralSession),
+        iosCustomBrowser,
+        androidAllowCustomBrowsers:
+            androidAllowCustomBrowsers && androidAllowCustomBrowsers.length
+                ? androidAllowCustomBrowsers
+                : undefined
+    };
+};
+
+/** What a step-up authorization request asks for. */
+export type StepUpAuthorizationRequest = {
+    acr?: AcrValue;
+    maxAge?: number;
+    orgCode?: string;
+    loginHint?: string;
+    lang?: string;
+    audience?: string | string[];
+};
+
+/** A step-up authorization code, with what is needed to exchange and check it. */
+export type StepUpAuthorization = {
+    authorizationCode: string;
+    codeVerifier: string;
+    /** The `nonce` sent; the new ID token must carry it. */
+    nonce: string;
+    /** The `acr_values` sent, or `null` when none was sent. */
+    acr: AcrValue | null;
+    /** The `max_age` sent, or `null` when none was sent. */
+    maxAge: number | null;
+    /** When the request started, in seconds since the epoch. */
+    startedAt: number;
 };
 
 /**
@@ -167,8 +242,7 @@ class AuthorizationCode {
         additionalParameters: LoginMethodParams | AdditionalParameters,
         options?: AuthBrowserOptions
     ): Promise<TokenResponse | null> {
-        // Warn about deprecated options (once per session)
-        warnDeprecatedAuthBrowserOptions(options);
+        const browserOptions = resolveBrowserOptions(options);
 
         let prompt: PromptTypes;
         switch (startPage) {
@@ -184,17 +258,6 @@ class AuthorizationCode {
         }
 
         const scopes = kindeSDK.scope.split(' ') as Scopes[];
-        const iosPrefersEphemeralSession =
-            options?.iosPrefersEphemeralSession ?? options?.ephemeralWebSession;
-
-        const iosCustomBrowser: IOSCustomBrowser | undefined =
-            options?.iosCustomBrowser &&
-            isIOSCustomBrowser(options.iosCustomBrowser)
-                ? options.iosCustomBrowser
-                : undefined;
-
-        const androidAllowCustomBrowsers: AndroidCustomBrowser[] | undefined =
-            options?.androidAllowCustomBrowsers?.filter(isAndroidCustomBrowser);
 
         // Clear any stale PKCE verifier from a previous auth attempt before starting a new flow.
         // This ensures we don't accidentally use an old verifier if something goes wrong.
@@ -215,16 +278,7 @@ class AuthorizationCode {
                 ),
                 usePKCE: true,
                 skipCodeExchange: true,
-                iosPrefersEphemeralSession:
-                    iosPrefersEphemeralSession === undefined
-                        ? false
-                        : Boolean(iosPrefersEphemeralSession),
-                iosCustomBrowser,
-                androidAllowCustomBrowsers:
-                    androidAllowCustomBrowsers &&
-                    androidAllowCustomBrowsers.length
-                        ? androidAllowCustomBrowsers
-                        : undefined
+                ...browserOptions
             });
 
             if (!result.authorizationCode) {
@@ -332,6 +386,158 @@ class AuthorizationCode {
                 return null;
             }
         }
+    }
+
+    /**
+     * Asks Kinde for a stronger or more recent authentication of the signed-in
+     * user (RFC 9470), and returns the authorization code without exchanging it.
+     *
+     * Unlike `authenticate`, this never touches `Storage`, sends no `prompt`
+     * (except `prompt=login` when step-up is unsupported and only `maxAge` was
+     * asked for, as js-utils does) and has no system-browser fallback: a
+     * definitive answer from Kinde must not send the user through Kinde again.
+     *
+     * Error codes on iOS: `react-native-app-auth` only maps the standard OAuth
+     * error codes there, so `unmet_authentication_requirements` and
+     * `login_required` arrive as a generic code (such as `authentication_failed`)
+     * with only the description. Those become a `StepUpError` with code
+     * `authorization_failed` that keeps the native code and description; the
+     * type is never guessed from the description. On Android the OAuth code is
+     * passed through, so they become the matching js-utils error.
+     *
+     * @returns The authorization code and what is needed to check the tokens
+     * it gives, or `null` if the user cancelled.
+     */
+    async stepUp(
+        kindeSDK: KindeSDK,
+        request: StepUpAuthorizationRequest,
+        options?: AuthBrowserOptions
+    ): Promise<StepUpAuthorization | null> {
+        const browserOptions = resolveBrowserOptions(options);
+
+        let supported: boolean;
+        try {
+            supported = await kindeSDK.isStepUpSupported();
+        } catch (error: any) {
+            throw new StepUpError(
+                'discovery_failed',
+                `Could not check whether step-up is supported: ${
+                    error?.message ?? String(error)
+                }`,
+                { cause: error }
+            );
+        }
+
+        if (!supported && request.acr !== undefined) {
+            throw new StepUpError(
+                'step_up_not_supported',
+                'Step-up is not supported on this environment.'
+            );
+        }
+
+        const nonce = generateRandomString();
+        const additionalParameters: Record<string, string> = {
+            supports_reauth: 'true',
+            nonce
+        };
+        let sentAcr: AcrValue | null = null;
+        let sentMaxAge: number | null = null;
+        if (supported) {
+            if (request.acr !== undefined) {
+                additionalParameters.acr_values = request.acr;
+                sentAcr = request.acr;
+            }
+            if (request.maxAge !== undefined) {
+                additionalParameters.max_age = String(request.maxAge);
+                sentMaxAge = request.maxAge;
+            }
+        } else {
+            // Kinde ignores max_age here, so ask for a full sign-in instead.
+            additionalParameters.prompt = PromptTypes.login;
+        }
+        if (request.orgCode !== undefined)
+            additionalParameters.org_code = String(request.orgCode);
+        if (request.loginHint !== undefined)
+            additionalParameters.login_hint = String(request.loginHint);
+        if (request.lang !== undefined)
+            additionalParameters.lang = String(request.lang);
+        if (request.audience !== undefined)
+            additionalParameters.audience = Array.isArray(request.audience)
+                ? request.audience.join(',')
+                : String(request.audience);
+
+        // react-native-app-auth reads the same module; without it, authorize() throws.
+        if (!NativeModules?.RNAppAuth) {
+            throw new StepUpError(
+                'app_auth_unavailable',
+                'Step-up needs the react-native-app-auth native module, which is not linked. Step-up has no system-browser fallback.'
+            );
+        }
+
+        const startedAt = Math.floor(Date.now() / 1000);
+        let result;
+        try {
+            result = await authorize({
+                clientId: kindeSDK.clientId,
+                redirectUrl: kindeSDK.redirectUri,
+                scopes: kindeSDK.scope.split(' ') as Scopes[],
+                serviceConfiguration: {
+                    authorizationEndpoint: kindeSDK.authorizationEndpoint,
+                    tokenEndpoint: kindeSDK.tokenEndpoint
+                },
+                additionalParameters,
+                usePKCE: true,
+                // Both platforms send the nonce from additionalParameters when this is true.
+                useNonce: true,
+                skipCodeExchange: true,
+                ...browserOptions
+            });
+        } catch (error: any) {
+            const nativeCode =
+                typeof error?.code === 'string' ? error.code : null;
+            const description =
+                typeof error?.message === 'string'
+                    ? error.message
+                    : String(error);
+            // react-native-app-auth checks `state` natively and does not return it.
+            const details = {
+                errorDescription: description,
+                state: '',
+                acr: request.acr ?? null,
+                maxAge: request.maxAge ?? null
+            };
+            if (nativeCode === 'unmet_authentication_requirements') {
+                throw new UnmetAuthenticationRequirementsError(details);
+            }
+            if (nativeCode === 'login_required') {
+                throw new LoginRequiredError(details);
+            }
+            if (isLikelyUserCancelled(error)) {
+                console.warn('Step-up cancelled.', description);
+                return null;
+            }
+            throw new StepUpError(
+                'authorization_failed',
+                `Step-up authorization failed: ${description}`,
+                { errorDescription: description, nativeCode, cause: error }
+            );
+        }
+
+        if (!result?.authorizationCode || !result.codeVerifier) {
+            throw new StepUpError(
+                'authorization_failed',
+                'Step-up authorization did not return an authorization code and PKCE verifier.'
+            );
+        }
+
+        return {
+            authorizationCode: result.authorizationCode,
+            codeVerifier: result.codeVerifier,
+            nonce,
+            acr: sentAcr,
+            maxAge: sentMaxAge,
+            startedAt
+        };
     }
 }
 

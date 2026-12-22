@@ -85,6 +85,52 @@ npm run test;
 
 For details on integrating this SDK into your project, head over to the [Kinde docs](https://kinde.com/docs/) and see the [React Native SDK 0.7x](https://kinde.com/docs/developer-tools/react-native-sdk/) doc 👍🏼.
 
+### Step-up authentication
+
+Step-up asks a signed-in user for a stronger (`acr`: `mfa`, or `phr` for phishing-resistant) or more recent (`maxAge`, in seconds) authentication before a sensitive action, without ending their session ([RFC 9470](https://www.rfc-editor.org/rfc/rfc9470)).
+
+```ts
+import {
+    StepUpError,
+    UnmetAuthenticationRequirementsError
+} from '@kinde-oss/react-native-sdk-0-7x';
+
+const requirement = { acr: 'mfa', maxAge: 300 } as const;
+
+// 1. Check. If it already holds, skip straight to the API call.
+if (!(await client.hasAuthenticationContext(requirement))) {
+    try {
+        // 2. Step up. Resolves with the new tokens, or null if the user cancelled.
+        const tokens = await client.stepUp(requirement);
+        if (!tokens) return; // cancelled: the session is unchanged
+    } catch (error) {
+        if (error instanceof UnmetAuthenticationRequirementsError) {
+            // Kinde could not collect the factor (for example, none is enrolled).
+            // This is final: do not retry or send the user to login.
+        } else if (error instanceof StepUpError) {
+            // See error.code, e.g. 'step_up_not_supported' or 'token_exchange_failed'.
+        }
+        return;
+    }
+}
+
+// 3. Call the API.
+await fetch('https://api.example.com/transfer', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${await client.getValidAccessToken()}` }
+});
+```
+
+- `stepUp` resolves `null` when the user cancels and rejects for everything else. Unless it succeeds, the existing session is left exactly as it was.
+- `phr` meets an `mfa` requirement. `maxAge: 0` asks the user to authenticate again now.
+- `stepUp` defaults `orgCode` to the organization in the current access token, and `audience` to the one the SDK was configured with.
+- `isStepUpSupported()` reads `/.well-known/openid-configuration`. When the environment does not support step-up, `acr` is rejected and a `maxAge`-only step-up asks for a full sign-in instead. `getAuthenticationContext()` then reports `authTime: null`, so a `maxAge` check stays `false`.
+- **Platform difference:** on Android, Kinde's `unmet_authentication_requirements` and `login_required` errors reject with `UnmetAuthenticationRequirementsError` and `LoginRequiredError`. On iOS, `react-native-app-auth` only reports the standard OAuth error codes, so they arrive as a `StepUpError` with code `authorization_failed`, the native code (such as `authentication_failed`) in `nativeCode`, and Kinde's description in `errorDescription`.
+- With an ephemeral browser session (`iosPrefersEphemeralSession`), the browser has no Kinde session to build on, so the user has to sign in fully, not just provide the missing factor.
+- `stepUp` needs the `react-native-app-auth` native module. Unlike `login`, it has no system-browser fallback.
+
+> **These checks run on the device and are for UI only.** `hasAuthenticationContext()` and `getAuthenticationContext()` read the stored tokens without verifying them. Your backend must check `acr` and `auth_time` on the verified access token for every sensitive request, and answer with an RFC 9470 `insufficient_user_authentication` challenge when they don't meet the requirement. `StepUpRequiredError` is exported for that case.
+
 ## Publishing
 
 The core team handles publishing.

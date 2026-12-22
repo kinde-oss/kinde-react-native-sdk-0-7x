@@ -24,15 +24,76 @@ import { FLAG_TYPE } from './constants';
 import { AuthBrowserOptions } from '../types/Auth';
 import { Linking } from 'react-native';
 import {
+    AuthenticationContext,
+    AuthenticationContextRequirement,
     generatePortalUrl,
+    hasAuthenticationContext as meetsAuthenticationContext,
+    isStepUpSupported as discoverStepUpSupport,
     LoginMethodParams,
     MemoryStorage,
+    readAuthenticationContext,
     setActiveStorage,
     StorageKeys,
     PortalPage,
     PromptTypes
 } from '@kinde/js-utils';
 import { version } from '../../package.json';
+import type { StepUpOptions } from '../types/StepUp';
+import { StepUpError } from '../common/exceptions/step-up.exception';
+import type { StepUpAuthorization } from './OAuth/AuthorizationCode';
+
+/** Clock skew allowed when comparing `auth_time` with this device's clock. */
+const STEP_UP_CLOCK_SKEW_SECONDS = 30;
+
+/**
+ * js-utils bounds discovery at 30 s. This outer bound only matters if its
+ * own timeout cannot fire (for example, a runtime without `DOMException`).
+ */
+const DISCOVERY_TIMEOUT_MS = 35 * 1000;
+
+type Claims = Record<string, unknown>;
+
+const decodeClaims = (token: unknown): Claims | null => {
+    if (typeof token !== 'string' || !token) return null;
+    try {
+        const claims = jwtDecode<Claims>(token);
+        return claims && typeof claims === 'object' ? claims : null;
+    } catch (_) {
+        return null;
+    }
+};
+
+const normalizeIssuer = (value: string) =>
+    value.trim().replace(/\/+$/, '').toLowerCase();
+
+const issuerMatches = (claim: unknown, issuer: string) =>
+    typeof claim === 'string' &&
+    claim !== '' &&
+    normalizeIssuer(claim) === normalizeIssuer(issuer);
+
+const withTimeout = <T>(
+    promise: Promise<T>,
+    timeoutMs: number,
+    onTimeout: () => Error
+): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(onTimeout()), timeoutMs);
+    });
+    const clear = () => {
+        if (timer !== undefined) clearTimeout(timer);
+    };
+    return Promise.race([promise, timeout]).then(
+        (value) => {
+            clear();
+            return value;
+        },
+        (error) => {
+            clear();
+            throw error;
+        }
+    );
+};
 
 class KindeSDK extends runtime.BaseAPI {
     public issuer: string;
@@ -46,6 +107,17 @@ class KindeSDK extends runtime.BaseAPI {
     public authBrowserOptions?: AuthBrowserOptions;
     private readonly minimumTokenValiditySeconds = 10;
     private static refreshInFlight = new Map<string, Promise<TokenResponse>>();
+    /** Only one step-up at a time; tokens are stored once for the whole app. */
+    private static stepUpInFlight = false;
+    /**
+     * Refresh tokens of sessions a step-up has replaced. A refresh that uses one
+     * of them and finishes later must neither save its tokens nor clear storage.
+     */
+    private static supersededRefreshTokens = new Set<string>();
+    /** How long a step-up waits for refreshes already in progress before saving. */
+    private static stepUpRefreshWaitMs = 10 * 1000;
+    /** Timeout for the step-up token request. */
+    private static stepUpTokenTimeoutMs = 30 * 1000;
 
     /**
      * The constructor function takes in a bunch of parameters and sets them to the class properties
@@ -457,7 +529,10 @@ class KindeSDK extends runtime.BaseAPI {
         formData.append('client_id', this.clientId);
         formData.append('grant_type', 'refresh_token');
         formData.append('refresh_token', refreshToken);
-        return this.fetchToken(formData);
+        return this.requestToken(
+            formData,
+            () => !KindeSDK.supersededRefreshTokens.has(refreshToken)
+        );
     }
 
     /**
@@ -482,6 +557,14 @@ class KindeSDK extends runtime.BaseAPI {
             },
             async (error: any) => {
                 KindeSDK.refreshInFlight.delete(refreshToken);
+
+                if (KindeSDK.supersededRefreshTokens.has(refreshToken)) {
+                    // A step-up replaced this session while the refresh was
+                    // running. Keep the new session and answer with it.
+                    const current = await Storage.getToken();
+                    if (current?.access_token) return current;
+                    throw error;
+                }
 
                 if (error?.error === 'invalid_grant') {
                     await Storage.clearAll();
@@ -531,6 +614,17 @@ class KindeSDK extends runtime.BaseAPI {
      * @returns A Promise that resolves to a TokenResponse object.
      */
     fetchToken(formData: FormData): Promise<TokenResponse> {
+        return this.requestToken(formData);
+    }
+
+    /**
+     * `fetchToken`, but `canPersist` is checked just before saving: when it
+     * returns false the tokens are discarded and the promise rejects.
+     */
+    private requestToken(
+        formData: FormData,
+        canPersist?: () => boolean
+    ): Promise<TokenResponse> {
         return new Promise(async (resolve, reject) => {
             const response = await fetch(this.tokenEndpoint, {
                 method: 'POST',
@@ -544,6 +638,15 @@ class KindeSDK extends runtime.BaseAPI {
             const dataResponse = await response.json();
             if (dataResponse.error) {
                 reject(dataResponse);
+                return;
+            }
+
+            if (canPersist && !canPersist()) {
+                reject(
+                    new Error(
+                        'Token response discarded: the session was replaced by a step-up.'
+                    )
+                );
                 return;
             }
 
@@ -837,6 +940,504 @@ class KindeSDK extends runtime.BaseAPI {
             returnUrl,
             subNav
         });
+    }
+
+    /**
+     * Asks the signed-in user for a stronger (`acr`) or more recent (`maxAge`)
+     * authentication without ending their session (RFC 9470), for example
+     * before a sensitive action.
+     *
+     * The session is replaced only on success. In every other case it is left
+     * exactly as it was.
+     *
+     * @param {StepUpOptions} options - `acr`, `maxAge` (at least one), and optional
+     * `orgCode` (defaults to the current organization), `loginHint`, `lang` and `audience`.
+     * @param {AuthBrowserOptions} [authBrowserOptions] - Authentication browser options.
+     * With an ephemeral browser session the user has to sign in fully.
+     * @returns The new tokens, or `null` if the user cancelled.
+     * @throws `UnmetAuthenticationRequirementsError` when Kinde cannot collect the
+     * requested context (do not retry or send the user to login), `LoginRequiredError`,
+     * or `StepUpError` for anything else (see its `code`).
+     */
+    async stepUp(
+        options: StepUpOptions,
+        authBrowserOptions?: AuthBrowserOptions
+    ): Promise<TokenResponse | null> {
+        const request = this.validateStepUpOptions(options);
+
+        if (KindeSDK.stepUpInFlight) {
+            throw new StepUpError(
+                'step_up_in_progress',
+                'Another step-up is already in progress.'
+            );
+        }
+        KindeSDK.stepUpInFlight = true;
+
+        try {
+            const session = await Storage.getToken();
+            const subject = this.sessionSubject(session);
+            if (!session?.access_token || !subject) {
+                throw new StepUpError(
+                    'no_session',
+                    'Step-up needs a signed-in user.'
+                );
+            }
+
+            const currentOrgCode = decodeClaims(session.access_token)?.[
+                'org_code'
+            ];
+            const authorization = await new AuthorizationCode().stepUp(
+                this,
+                {
+                    ...request,
+                    orgCode:
+                        request.orgCode ??
+                        (typeof currentOrgCode === 'string' && currentOrgCode
+                            ? currentOrgCode
+                            : undefined),
+                    audience:
+                        request.audience ??
+                        (this.additionalParameters.audience as
+                            string | string[] | undefined)
+                },
+                authBrowserOptions || this.authBrowserOptions
+            );
+            if (!authorization) return null;
+
+            const tokens = await this.exchangeStepUpCode(authorization);
+            this.validateStepUpTokens(tokens, authorization, {
+                subject,
+                hasRefreshToken: Boolean(session.refresh_token)
+            });
+            await this.saveStepUpTokens(tokens, subject);
+            return tokens;
+        } finally {
+            KindeSDK.stepUpInFlight = false;
+        }
+    }
+
+    /**
+     * The authentication context (`acr`, `amr`, `auth_time`) of the stored
+     * session, read from its tokens. This runs on the device and is for UI only:
+     * the backend must check `acr` and `auth_time` on the verified access token.
+     *
+     * `authTime` is `null` when step-up is not supported or discovery fails,
+     * because `auth_time` cannot be trusted then. Does not refresh or clear the session.
+     * @returns The context, or `null` when there is no stored session.
+     */
+    async getAuthenticationContext(): Promise<AuthenticationContext | null> {
+        return this.readStoredAuthenticationContext(true);
+    }
+
+    /**
+     * Whether the stored session meets `requirement`. `phr` meets an `mfa`
+     * requirement, and a `maxAge` check fails when `authTime` is unknown.
+     * This runs on the device and is for UI only: the backend must check `acr`
+     * and `auth_time` on the verified access token. Does not refresh or clear the session.
+     * @param {AuthenticationContextRequirement} requirement - `acr` and/or `maxAge` (seconds).
+     */
+    async hasAuthenticationContext(
+        requirement: AuthenticationContextRequirement
+    ): Promise<boolean> {
+        if (!requirement || typeof requirement !== 'object') {
+            throw new TypeError('A requirement object is required.');
+        }
+        // Validates `acr` and `maxAge` the same way js-utils does; throws if invalid.
+        meetsAuthenticationContext(
+            { acr: null, amr: [], authTime: null },
+            requirement,
+            0
+        );
+
+        const context = await this.readStoredAuthenticationContext(
+            requirement.maxAge != null
+        );
+        if (!context) return false;
+
+        const now = Math.floor(Date.now() / 1000);
+        // js-utils rejects an auth_time even a second ahead of this clock.
+        const authTime =
+            context.authTime !== null &&
+            context.authTime > now &&
+            context.authTime <= now + STEP_UP_CLOCK_SKEW_SECONDS
+                ? now
+                : context.authTime;
+        return meetsAuthenticationContext(
+            { ...context, authTime },
+            requirement,
+            now
+        );
+    }
+
+    /**
+     * Whether this Kinde environment supports step-up: its
+     * `/.well-known/openid-configuration` lists `acr_values_supported`.
+     * The answer is cached by js-utils.
+     * @throws When the discovery document cannot be read.
+     */
+    async isStepUpSupported(): Promise<boolean> {
+        return withTimeout(
+            discoverStepUpSupport(this.issuer),
+            DISCOVERY_TIMEOUT_MS,
+            () =>
+                new Error(
+                    `Timed out reading the OpenID configuration from ${this.issuer}.`
+                )
+        );
+    }
+
+    private validateStepUpOptions(options: StepUpOptions): StepUpOptions {
+        const invalid = (message: string) =>
+            new StepUpError('invalid_options', message);
+
+        if (!options || typeof options !== 'object') {
+            throw invalid('stepUp requires an options object.');
+        }
+        const acr = options.acr ?? undefined;
+        const maxAge = options.maxAge ?? undefined;
+
+        if (acr === undefined && maxAge === undefined) {
+            throw invalid('stepUp requires acr or maxAge.');
+        }
+        if (acr !== undefined && acr !== 'mfa' && acr !== 'phr') {
+            throw invalid(
+                `acr must be "mfa" or "phr". Received ${String(acr)}.`
+            );
+        }
+        if (
+            maxAge !== undefined &&
+            (typeof maxAge !== 'number' ||
+                !Number.isInteger(maxAge) ||
+                maxAge < 0)
+        ) {
+            throw invalid(
+                `maxAge must be a non-negative integer number of seconds. Received ${String(
+                    maxAge
+                )}.`
+            );
+        }
+        for (const key of ['orgCode', 'loginHint', 'lang'] as const) {
+            const value = options[key];
+            if (value != null && typeof value !== 'string') {
+                throw invalid(`${key} must be a string.`);
+            }
+        }
+        const { audience } = options;
+        if (
+            audience != null &&
+            typeof audience !== 'string' &&
+            !(
+                Array.isArray(audience) &&
+                audience.every((value) => typeof value === 'string')
+            )
+        ) {
+            throw invalid('audience must be a string or an array of strings.');
+        }
+
+        return {
+            acr,
+            maxAge,
+            orgCode: options.orgCode ?? undefined,
+            loginHint: options.loginHint ?? undefined,
+            lang: options.lang ?? undefined,
+            audience: audience ?? undefined
+        };
+    }
+
+    /** The `sub` of a stored session, from its ID token or else its access token. */
+    private sessionSubject(session: TokenResponse | null): string | null {
+        if (!session) return null;
+        const subject =
+            decodeClaims(session.id_token)?.['sub'] ??
+            decodeClaims(session.access_token)?.['sub'];
+        return typeof subject === 'string' && subject ? subject : null;
+    }
+
+    /**
+     * Exchanges a step-up authorization code. Unlike `getToken`/`fetchToken`,
+     * this neither returns the stored token nor saves anything, and it settles
+     * on network errors and on timeout.
+     */
+    private async exchangeStepUpCode(
+        authorization: StepUpAuthorization
+    ): Promise<TokenResponse> {
+        const formData = new FormData();
+        formData.append('code', authorization.authorizationCode);
+        formData.append('client_id', this.clientId);
+        formData.append('grant_type', 'authorization_code');
+        formData.append('redirect_uri', this.redirectUri);
+        formData.append('code_verifier', authorization.codeVerifier);
+
+        const controller =
+            typeof AbortController === 'function'
+                ? new AbortController()
+                : null;
+        const exchange = (async () => {
+            const response = await fetch(this.tokenEndpoint, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'multipart/form-data',
+                    'Kinde-SDK': `ReactNative/${version}`
+                },
+                body: formData,
+                ...(controller ? { signal: controller.signal } : {})
+            });
+
+            let body: any;
+            try {
+                body = await response.json();
+            } catch (error) {
+                throw new StepUpError(
+                    'token_exchange_failed',
+                    `The token endpoint did not return JSON (status ${response.status}).`,
+                    { cause: error }
+                );
+            }
+
+            if (
+                !response.ok ||
+                !body ||
+                typeof body !== 'object' ||
+                body.error
+            ) {
+                const description =
+                    body?.error_description ?? body?.error ?? null;
+                throw new StepUpError(
+                    'token_exchange_failed',
+                    `The step-up token request failed (status ${response.status})${
+                        description ? `: ${description}` : '.'
+                    }`,
+                    { errorDescription: description }
+                );
+            }
+            return body as TokenResponse;
+        })();
+
+        try {
+            return await withTimeout(
+                exchange,
+                KindeSDK.stepUpTokenTimeoutMs,
+                () => {
+                    controller?.abort();
+                    return new StepUpError(
+                        'token_exchange_failed',
+                        'The step-up token request timed out.'
+                    );
+                }
+            );
+        } catch (error: any) {
+            if (error instanceof StepUpError) throw error;
+            throw new StepUpError(
+                'token_exchange_failed',
+                `The step-up token request failed: ${
+                    error?.message ?? String(error)
+                }`,
+                { cause: error }
+            );
+        } finally {
+            // Settle any late rejection after a timeout.
+            exchange.catch(() => undefined);
+        }
+    }
+
+    /**
+     * Checks the new tokens against the request and the current user, before
+     * anything is saved. Signatures are not verified here, as elsewhere in this
+     * SDK: the tokens come straight from Kinde's token endpoint over TLS.
+     */
+    private validateStepUpTokens(
+        tokens: TokenResponse,
+        authorization: StepUpAuthorization,
+        current: { subject: string; hasRefreshToken: boolean }
+    ) {
+        const invalid = (message: string) =>
+            new StepUpError('token_validation_failed', message);
+
+        if (
+            typeof tokens.access_token !== 'string' ||
+            !tokens.access_token ||
+            typeof tokens.id_token !== 'string' ||
+            !tokens.id_token
+        ) {
+            throw invalid(
+                'Step-up did not return both an access token and an ID token.'
+            );
+        }
+        if (current.hasRefreshToken && !tokens.refresh_token) {
+            throw invalid(
+                'Step-up did not return a replacement refresh token.'
+            );
+        }
+
+        const claims = decodeClaims(tokens.id_token);
+        if (!claims) {
+            throw invalid(
+                'Step-up returned an ID token that cannot be decoded.'
+            );
+        }
+        if (claims['nonce'] !== authorization.nonce) {
+            throw invalid('Step-up ID token nonce does not match the request.');
+        }
+        if (!issuerMatches(claims['iss'], this.issuer)) {
+            throw invalid('Step-up ID token was not issued by this issuer.');
+        }
+        const audience = claims['aud'];
+        const audiences = Array.isArray(audience) ? audience : [audience];
+        if (!audiences.includes(this.clientId)) {
+            throw invalid(
+                'Step-up ID token audience does not include this client.'
+            );
+        }
+        if (claims['sub'] !== current.subject) {
+            throw invalid(
+                'Step-up ID token belongs to a different user than the current session.'
+            );
+        }
+
+        if (authorization.acr) {
+            const context = readAuthenticationContext({ idToken: claims });
+            if (
+                !context ||
+                !meetsAuthenticationContext(context, {
+                    acr: authorization.acr
+                })
+            ) {
+                throw invalid(
+                    `Step-up did not meet the requested authentication context (${authorization.acr}).`
+                );
+            }
+        }
+
+        if (authorization.maxAge !== null) {
+            const now = Math.floor(Date.now() / 1000);
+            // 0 asks for a new authentication, not a zero-second-old one.
+            const earliest =
+                authorization.maxAge === 0
+                    ? authorization.startedAt
+                    : now - authorization.maxAge;
+            const authTime = claims['auth_time'];
+            if (
+                typeof authTime !== 'number' ||
+                !Number.isFinite(authTime) ||
+                authTime < earliest - STEP_UP_CLOCK_SKEW_SECONDS ||
+                authTime > now + STEP_UP_CLOCK_SKEW_SECONDS
+            ) {
+                throw invalid(
+                    'Step-up ID token auth_time is missing or older than the requested maxAge.'
+                );
+            }
+        }
+    }
+
+    /**
+     * Saves validated step-up tokens, unless the user signed out or switched
+     * accounts meanwhile. Refreshes of the replaced session are told to keep
+     * their hands off the new tokens.
+     */
+    private async saveStepUpTokens(tokens: TokenResponse, subject: string) {
+        await this.waitForRefreshesInFlight();
+
+        const previous = await Storage.getToken();
+        if (
+            !previous?.access_token ||
+            this.sessionSubject(previous) !== subject
+        ) {
+            throw new StepUpError(
+                'session_changed',
+                'The session ended or changed during the step-up. The new tokens were discarded.'
+            );
+        }
+
+        // The new refresh token must stay usable, even if Kinde returned the same one.
+        if (tokens.refresh_token) {
+            KindeSDK.supersededRefreshTokens.delete(tokens.refresh_token);
+        }
+        const replacedRefreshToken =
+            previous.refresh_token &&
+            previous.refresh_token !== tokens.refresh_token
+                ? previous.refresh_token
+                : undefined;
+        if (replacedRefreshToken) {
+            KindeSDK.supersededRefreshTokens.add(replacedRefreshToken);
+        }
+
+        try {
+            await Storage.setToken(tokens);
+        } catch (error: any) {
+            try {
+                await Storage.setToken(previous);
+                if (replacedRefreshToken) {
+                    KindeSDK.supersededRefreshTokens.delete(
+                        replacedRefreshToken
+                    );
+                }
+            } catch (restoreError) {
+                console.error(
+                    'Could not restore the previous session after the step-up tokens failed to save.',
+                    restoreError
+                );
+            }
+            throw new StepUpError(
+                'token_persistence_failed',
+                `Could not save the step-up tokens: ${
+                    error?.message ?? String(error)
+                }`,
+                { cause: error }
+            );
+        }
+    }
+
+    /** Lets refreshes already running finish first, for a bounded time. */
+    private async waitForRefreshesInFlight() {
+        const pending = Array.from(KindeSDK.refreshInFlight.values()).map(
+            (refresh) =>
+                refresh.then(
+                    () => undefined,
+                    () => undefined
+                )
+        );
+        if (!pending.length) return;
+
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+            Promise.all(pending),
+            new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, KindeSDK.stepUpRefreshWaitMs);
+            })
+        ]);
+        if (timer !== undefined) clearTimeout(timer);
+    }
+
+    /**
+     * Builds the authentication context from the stored tokens with js-utils'
+     * pure helpers (js-utils' own storage does not hold this SDK's tokens).
+     * @param trustAuthTime - When true, `authTime` is kept only if the token
+     * issuer is this issuer and discovery says step-up is supported.
+     */
+    private async readStoredAuthenticationContext(
+        trustAuthTime: boolean
+    ): Promise<AuthenticationContext | null> {
+        const session = await Storage.getToken();
+        if (!session) return null;
+
+        const idToken = decodeClaims(session.id_token);
+        const accessToken = decodeClaims(session.access_token);
+        const context = readAuthenticationContext({ idToken, accessToken });
+        if (!context || !trustAuthTime || context.authTime === null) {
+            return context;
+        }
+
+        let supported = false;
+        if (
+            issuerMatches(idToken?.['iss'] ?? accessToken?.['iss'], this.issuer)
+        ) {
+            try {
+                supported = await this.isStepUpSupported();
+            } catch (_) {
+                supported = false;
+            }
+        }
+        return supported ? context : { ...context, authTime: null };
     }
 
     get authorizationEndpoint(): string {

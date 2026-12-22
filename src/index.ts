@@ -67,6 +67,20 @@ export {
     Storage
 };
 
+export {
+    UnmetAuthenticationRequirementsError,
+    LoginRequiredError,
+    StepUpRequiredError
+} from '@kinde/js-utils';
+export { StepUpError } from './common/exceptions/step-up.exception';
+export type { StepUpErrorCode } from './common/exceptions/step-up.exception';
+export type {
+    StepUpOptions,
+    AcrValue,
+    AuthenticationContext,
+    AuthenticationContextRequirement
+} from './types/StepUp';
+
 export * from './SDK/KindeProvider';
 export * from './SDK/Enums';
 export * from './SDK/Utils';
