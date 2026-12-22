@@ -1,6 +1,6 @@
 # Example App (KindeSDKRN)
 
-The iOS and Android samples use React Native 0.87.1, React 19.2.3 and the New
+The iOS and Android samples use React Native 0.89.0, React 19.3.0 and the New
 Architecture. These development requirements do not raise the published SDK's
 React Native peer requirement of >= 0.73.
 
@@ -9,16 +9,16 @@ React Native peer requirement of >= 0.73.
 This is a breaking upgrade for contributors running the native samples:
 
 - React Native 0.73 / React 18 development tooling moves to React Native
-  0.87.1 / React 19.2.3.
+  0.89.0 / React 19.3.0.
 - The samples require the New Architecture, iOS 15.1+ and Android API 24+.
   Their Node, Xcode, Gradle and Android SDK requirements also change below.
 - Obsolete manually linked React Native Xcode projects and tvOS targets are
   removed. Only the iOS app and its existing test target are migrated here.
 
 These are **not intended SDK consumer breaking changes**: the published runtime
-dependencies, peer ranges and public method signatures remain unchanged. The six
-new CLI/Babel/Jest/Metro packages are development-only. Consumers do not have to
-upgrade their applications to React 19 or React Native 0.87 to use this SDK.
+dependencies, peer ranges and public method signatures remain unchanged. The
+CLI/Babel/Jest/Metro tooling is development-only. Consumers do not have to
+upgrade their applications to React 19 or React Native 0.89 to use this SDK.
 The only SDK source adjustment normalizes an absent initial URL with `url ?? null`,
 retaining support for the older `string | null` result.
 
@@ -27,7 +27,7 @@ a separate React Native 0.73 / React 18 build and test project; that job and nat
 authentication/device checks must pass before compatibility is considered verified.
 
 The newer sample platform floors and New Architecture requirement cannot be
-retained at their old values while using supported React Native 0.87.1 settings.
+retained at their old values while using supported React Native 0.89.0 settings.
 If older development environments must remain supported, use a separate legacy
 sample/tooling lane or defer this tooling upgrade; do not lower native requirements
 or disable the New Architecture to force a build.
@@ -37,11 +37,11 @@ or disable the New Architecture to force a build.
 | Tool                    | Required version                                        |
 | ----------------------- | ------------------------------------------------------- |
 | Node.js                 | 22.13+ on Node 22, 24.3+ on Node 24, or 26+             |
-| Ruby                    | 3.4.10, pinned in `ios/.ruby-version` and `ios/Gemfile` |
+| Ruby                    | 3.4.11, pinned in `ios/.ruby-version` and `ios/Gemfile` |
 | CocoaPods               | Install through the pinned Bundler environment          |
 | Xcode                   | 16.1+ with an iOS 15.1+ simulator                       |
 | JDK                     | 17+ compatible with Gradle 9.4.1                        |
-| Android SDK             | Platform 37, Build Tools 37.0.0 and NDK 27.1.12297006   |
+| Android SDK             | Platform 37, Build Tools 37.0.0 and NDK 28.2.13676358   |
 | Android device/emulator | API 24+                                                 |
 
 Use the repository's declared Yarn version to install JavaScript dependencies:
@@ -97,7 +97,7 @@ cd android
 ./gradlew :app:assembleDebug
 ```
 
-The sample targets Android API 36, compiles against API 37 and requires API 24+.
+The sample targets and compiles against Android API 37 and requires API 24+.
 Both platforms use `example/index.js` as their JavaScript entry point.
 
 ## Validation
@@ -120,14 +120,14 @@ do not disable the New Architecture or patch installed dependencies to hide it.
 
 ## Migration references
 
-- [Official React Native 0.87.1 template](https://github.com/react-native-community/template/tree/0.87.1/template):
+- [Official React Native 0.89.0 template](https://github.com/react-native-community/template/tree/0.89.0/template):
   the development dependency versions, Babel/Metro presets, Android toolchain
   and native application entry points follow this versioned reference.
-- [Android Gradle properties](https://github.com/react-native-community/template/blob/0.87.1/template/android/gradle.properties):
+- [Android Gradle properties](https://github.com/react-native-community/template/blob/0.89.0/template/android/gradle.properties):
   the `android.builtInKotlin=false` and `android.newDsl=false` settings are
   upstream AGP 9 compatibility settings, not local dependency patches.
-- [iOS factory startup](https://github.com/react-native-community/template/blob/0.87.1/template/ios/HelloWorld/AppDelegate.swift)
-  and [Podfile](https://github.com/react-native-community/template/blob/0.87.1/template/ios/Podfile):
+- [iOS factory startup](https://github.com/react-native-community/template/blob/0.89.0/template/ios/HelloWorld/AppDelegate.swift)
+  and [Podfile](https://github.com/react-native-community/template/blob/0.89.0/template/ios/Podfile):
   this sample retains Objective-C++ to preserve its existing AppAuth callbacks,
   and adjusts the application root to the repository's nested iOS layout.
 - [React Native 0.82: New Architecture only](https://reactnative.dev/blog/2025/10/08/react-native-0.82):

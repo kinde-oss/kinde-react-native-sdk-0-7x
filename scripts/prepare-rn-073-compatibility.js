@@ -22,12 +22,38 @@ const developmentPackages = [
 
 fs.mkdirSync(destination, { recursive: true });
 
+for (const directory of ['src', '__tests__']) {
+    fs.rmSync(path.join(destination, directory), {
+        recursive: true,
+        force: true
+    });
+}
+
 // Copies ensure module resolution uses the fixture's React Native, not the root's.
 for (const file of ['src', '__tests__', 'tsconfig.json', 'babel.config.js']) {
     fs.cpSync(path.join(root, file), path.join(destination, file), {
         recursive: true
     });
 }
+
+const publishedPackage = path.join(destination, 'published-package');
+fs.rmSync(publishedPackage, { recursive: true, force: true });
+fs.mkdirSync(publishedPackage, { recursive: true });
+fs.cpSync(path.join(root, 'dist'), path.join(publishedPackage, 'dist'), {
+    recursive: true
+});
+fs.writeFileSync(
+    path.join(publishedPackage, 'package.json'),
+    `${JSON.stringify(
+        {
+            name: manifest.name,
+            version: manifest.version,
+            main: manifest.main
+        },
+        null,
+        4
+    )}\n`
+);
 
 const fixture = {
     name: 'kinde-rn-073-compatibility',
@@ -65,6 +91,29 @@ const fixture = {
 fs.writeFileSync(
     path.join(destination, 'package.json'),
     `${JSON.stringify(fixture, null, 4)}\n`
+);
+fs.writeFileSync(
+    path.join(destination, '__tests__', 'published-dist.spec.js'),
+    `jest.mock('react-native-app-auth', () => ({
+    authorize: jest.fn(),
+    logout: jest.fn(),
+    refresh: jest.fn(),
+    revoke: jest.fn()
+}));
+
+jest.mock('react-native-keychain', () => ({
+    setGenericPassword: jest.fn(),
+    getGenericPassword: jest.fn(),
+    resetGenericPassword: jest.fn()
+}));
+
+jest.mock('react-native', () => ({ Linking: {} }));
+
+test('loads the built SDK entry under React Native 0.73', () => {
+    const { KindeSDK } = require('../published-package');
+    expect(typeof KindeSDK).toBe('function');
+});
+`
 );
 console.log(
     `Prepared React Native 0.73 compatibility project at ${destination}`
