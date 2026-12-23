@@ -61,6 +61,7 @@ project.xcworkspace
 /ios/*.xcworkspace/
 /example/ios/Pods/
 /example/ios/*.xcworkspace/
+/example/ios/.xcode.env.local
 
 # Bundler (iOS)
 /ios/.bundle/
