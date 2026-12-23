@@ -388,7 +388,7 @@ describe('KindeSDK', () => {
             loginSpy.mockRestore();
         });
 
-        test('does not call login for an invitation code on the logout redirect route', async () => {
+        test('does not start an invitation login from the distinct logout destination', async () => {
             const loginSpy = jest.spyOn(KindeSDK.prototype, 'login');
             const client = new KindeSDK(
                 configuration.issuer,
@@ -397,10 +397,62 @@ describe('KindeSDK', () => {
                 'myapp://kinde_logout'
             );
 
-            client.handleDeepLink('myapp://kinde_logout?invitation_code=x');
+            client.handleDeepLink(
+                'myapp://user@kinde_logout?invitation_code=x'
+            );
 
             expect(loginSpy).not.toHaveBeenCalled();
 
+            loginSpy.mockRestore();
+        });
+
+        test('allows invitations on a distinct path that shares a logout prefix', async () => {
+            const loginSpy = jest.spyOn(KindeSDK.prototype, 'login');
+            const client = new KindeSDK(
+                configuration.issuer,
+                configuration.redirectUri,
+                configuration.clientId,
+                'myapp://myhost/logout'
+            );
+
+            client.handleDeepLink(
+                'myapp://myhost/logout-invite?invitation_code=x'
+            );
+
+            expect(loginSpy).toHaveBeenCalledWith({
+                prompt: 'create',
+                invitationCode: 'x'
+            });
+
+            loginSpy.mockRestore();
+        });
+
+        test('allows invitations on a shared destination outside an active logout', async () => {
+            const loginSpy = jest.spyOn(KindeSDK.prototype, 'login');
+
+            globalClient.handleDeepLink(
+                `${configuration.logoutRedirectUri}?invitation_code=x`
+            );
+
+            expect(loginSpy).toHaveBeenCalledWith({
+                prompt: 'create',
+                invitationCode: 'x'
+            });
+
+            loginSpy.mockRestore();
+        });
+
+        test('does not start an invitation login from a shared destination during logout', async () => {
+            const loginSpy = jest.spyOn(KindeSDK.prototype, 'login');
+            globalClient.pendingLogoutCount = 1;
+
+            globalClient.handleDeepLink(
+                `${configuration.logoutRedirectUri}?invitation_code=x`
+            );
+
+            expect(loginSpy).not.toHaveBeenCalled();
+
+            globalClient.pendingLogoutCount = 0;
             loginSpy.mockRestore();
         });
     });

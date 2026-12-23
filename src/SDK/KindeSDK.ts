@@ -46,6 +46,7 @@ class KindeSDK extends runtime.BaseAPI {
     public authBrowserOptions?: AuthBrowserOptions;
     private readonly minimumTokenValiditySeconds = 10;
     private static refreshInFlight = new Map<string, Promise<TokenResponse>>();
+    private pendingLogoutCount = 0;
 
     /**
      * The constructor function takes in a bunch of parameters and sets them to the class properties
@@ -113,13 +114,42 @@ class KindeSDK extends runtime.BaseAPI {
             });
     }
 
+    private hasSameRedirectDestination(first: string, second: string) {
+        const firstUrl = new Url(first);
+        const secondUrl = new Url(second);
+
+        return (
+            firstUrl.protocol.toLowerCase() ===
+                secondUrl.protocol.toLowerCase() &&
+            firstUrl.hostname.toLowerCase() ===
+                secondUrl.hostname.toLowerCase() &&
+            firstUrl.port === secondUrl.port &&
+            firstUrl.pathname === secondUrl.pathname
+        );
+    }
+
     /**
      * This function handles the deep link url that opens the app.
      * @param {string | null} url - The URL that triggered the deep link.
      */
     private handleDeepLink(url: string | null) {
-        // The logout return route must never start an invitation login, which clears the local session.
-        if (!url || url.startsWith(this.logoutRedirectUri)) return;
+        if (!url) return;
+
+        const isLogoutDestination = this.hasSameRedirectDestination(
+            url,
+            this.logoutRedirectUri
+        );
+        const loginAndLogoutShareDestination = this.hasSameRedirectDestination(
+            this.redirectUri,
+            this.logoutRedirectUri
+        );
+
+        if (
+            isLogoutDestination &&
+            (!loginAndLogoutShareDestination || this.pendingLogoutCount > 0)
+        ) {
+            return;
+        }
 
         const URLParsed = new Url(url, true);
         const { invitation_code: invitationCode } = URLParsed.query;
@@ -275,6 +305,7 @@ class KindeSDK extends runtime.BaseAPI {
                 let cleanup = () => {
                     // assigned below
                 };
+                let cleanedUp = false;
 
                 const timeout = setTimeout(
                     () => {
@@ -287,7 +318,14 @@ class KindeSDK extends runtime.BaseAPI {
                 const handler = (event: any) => {
                     const url = event?.url ? String(event.url) : '';
                     if (!url) return;
-                    if (!url.startsWith(this.logoutRedirectUri)) return;
+                    if (
+                        !this.hasSameRedirectDestination(
+                            url,
+                            this.logoutRedirectUri
+                        )
+                    ) {
+                        return;
+                    }
                     cleanup();
                     resolve(true);
                 };
@@ -296,9 +334,13 @@ class KindeSDK extends runtime.BaseAPI {
                     'url',
                     handler
                 );
+                this.pendingLogoutCount++;
 
                 cleanup = () => {
+                    if (cleanedUp) return;
+                    cleanedUp = true;
                     clearTimeout(timeout);
+                    this.pendingLogoutCount--;
                     if (subscription?.remove) subscription.remove();
                     // Back-compat for older RN versions
                     if ((Linking as any).removeEventListener) {
