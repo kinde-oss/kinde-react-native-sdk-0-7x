@@ -51,7 +51,11 @@ export default function App() {
         setStatus('Logging out…');
         try {
             const ok = await client.logout(false);
-            setStatus(ok ? 'Logged out (redirect received)' : 'Logout failed');
+            setStatus(
+                ok
+                    ? 'Local session cleared; logout return URL received'
+                    : 'Local session cleared; logout return not received'
+            );
         } catch (e: any) {
             setStatus('Logout error');
             setError(e?.message ?? String(e));

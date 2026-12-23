@@ -118,7 +118,8 @@ class KindeSDK extends runtime.BaseAPI {
      * @param {string | null} url - The URL that triggered the deep link.
      */
     private handleDeepLink(url: string | null) {
-        if (!url) return;
+        // The logout return route must never start an invitation login, which clears the local session.
+        if (!url || url.startsWith(this.logoutRedirectUri)) return;
 
         const URLParsed = new Url(url, true);
         const { invitation_code: invitationCode } = URLParsed.query;

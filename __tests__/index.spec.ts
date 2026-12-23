@@ -387,6 +387,22 @@ describe('KindeSDK', () => {
 
             loginSpy.mockRestore();
         });
+
+        test('does not call login for an invitation code on the logout redirect route', async () => {
+            const loginSpy = jest.spyOn(KindeSDK.prototype, 'login');
+            const client = new KindeSDK(
+                configuration.issuer,
+                configuration.redirectUri,
+                configuration.clientId,
+                'myapp://kinde_logout'
+            );
+
+            client.handleDeepLink('myapp://kinde_logout?invitation_code=x');
+
+            expect(loginSpy).not.toHaveBeenCalled();
+
+            loginSpy.mockRestore();
+        });
     });
 
     describe('Redirect', () => {
