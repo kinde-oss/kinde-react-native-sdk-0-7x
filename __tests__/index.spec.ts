@@ -447,18 +447,65 @@ describe('KindeSDK', () => {
             loginSpy.mockRestore();
         });
 
-        test('does not start an invitation login from a shared destination during logout', async () => {
-            const loginSpy = jest.spyOn(KindeSDK.prototype, 'login');
-            globalClient.pendingLogoutCount = 1;
-
-            globalClient.handleDeepLink(
-                `${configuration.logoutRedirectUri}?invitation_code=x`
+        test('suppresses invitations across the full logout event dispatch', async () => {
+            const listeners: Array<(event: { url: string }) => void> = [];
+            const subscribe = (
+                _event: string,
+                listener: (event: { url: string }) => void
+            ) => {
+                listeners.push(listener);
+                return { remove: jest.fn() };
+            };
+            const destination = 'myapp://callback/logout';
+            const redirect = `${destination}?source=logout`;
+            const loginSpy = jest
+                .spyOn(KindeSDK.prototype, 'login')
+                .mockResolvedValue(null);
+            Linking.addEventListener
+                .mockImplementationOnce(subscribe)
+                .mockImplementationOnce(subscribe)
+                .mockImplementationOnce(subscribe);
+            const client = new KindeSDK(
+                configuration.issuer,
+                destination,
+                configuration.clientId,
+                redirect
             );
+            const returned = jest.fn();
+            const returnEvent = { url: `${redirect}&invitation_code=x` };
+            let secondClient: KindeSDK;
+            Linking.openURL.mockImplementationOnce(async () => {
+                secondClient = new KindeSDK(
+                    configuration.issuer,
+                    `${destination}/`,
+                    configuration.clientId,
+                    `${destination}/`
+                );
+                listeners[1]({ url: destination });
+                listeners[1]({
+                    url: 'myapp://user@callback/logout?source=logout'
+                });
+                listeners[1]({
+                    url: 'myapp://callback/logout/other?source=logout'
+                });
+            });
 
-            expect(loginSpy).not.toHaveBeenCalled();
+            try {
+                const logout = client.logout().then(returned);
+                await flushPromises();
+                expect(listeners).toHaveLength(3);
+                expect(returned).not.toHaveBeenCalled();
+                for (const listener of listeners) listener(returnEvent);
+                await logout;
+                expect(returned).toHaveBeenCalledWith(true);
+                expect(loginSpy).not.toHaveBeenCalled();
 
-            globalClient.pendingLogoutCount = 0;
-            loginSpy.mockRestore();
+                listeners[2](returnEvent);
+                expect(loginSpy).toHaveBeenCalledTimes(1);
+                expect(loginSpy.mock.contexts[0]).toBe(secondClient);
+            } finally {
+                loginSpy.mockRestore();
+            }
         });
     });
 

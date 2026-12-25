@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
     SafeAreaView,
+    Platform,
     Button,
     Text,
     View,
@@ -32,7 +33,7 @@ export default function App() {
               text: '#f9fafb',
               errorBackground: '#7f1d1d',
               errorText: '#fee2e2',
-              button: '#93c5fd'
+              button: Platform.OS === 'android' ? '#1d4ed8' : '#93c5fd'
           }
         : {
               background: '#ffffff',

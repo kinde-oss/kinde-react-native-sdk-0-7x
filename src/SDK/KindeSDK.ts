@@ -46,7 +46,7 @@ class KindeSDK extends runtime.BaseAPI {
     public authBrowserOptions?: AuthBrowserOptions;
     private readonly minimumTokenValiditySeconds = 10;
     private static refreshInFlight = new Map<string, Promise<TokenResponse>>();
-    private pendingLogoutCount = 0;
+    private static pendingLogouts = new Map<string, number>();
 
     /**
      * The constructor function takes in a bunch of parameters and sets them to the class properties
@@ -114,20 +114,14 @@ class KindeSDK extends runtime.BaseAPI {
             });
     }
 
-    private hasSameRedirectDestination(first: string, second: string) {
-        const firstUrl = new Url(first);
-        const secondUrl = new Url(second);
-        const firstPath = firstUrl.pathname.replace(/\/+$/, '');
-        const secondPath = secondUrl.pathname.replace(/\/+$/, '');
-
-        return (
-            firstUrl.protocol.toLowerCase() ===
-                secondUrl.protocol.toLowerCase() &&
-            firstUrl.hostname.toLowerCase() ===
-                secondUrl.hostname.toLowerCase() &&
-            firstUrl.port === secondUrl.port &&
-            firstPath === secondPath
-        );
+    private redirectDestinationKey(uri: string) {
+        const url = new Url(uri);
+        return JSON.stringify([
+            url.protocol,
+            url.hostname,
+            url.port,
+            url.pathname.replace(/\/+$/, '')
+        ]);
     }
 
     private matchesRedirectRoute(url: string, redirectUri: string) {
@@ -165,14 +159,13 @@ class KindeSDK extends runtime.BaseAPI {
             url,
             this.logoutRedirectUri
         );
-        const loginAndLogoutShareDestination = this.hasSameRedirectDestination(
-            this.redirectUri,
-            this.logoutRedirectUri
-        );
-
         if (
             isLogoutDestination &&
-            (!loginAndLogoutShareDestination || this.pendingLogoutCount > 0)
+            (this.redirectDestinationKey(this.redirectUri) !==
+                this.redirectDestinationKey(this.logoutRedirectUri) ||
+                KindeSDK.pendingLogouts.has(
+                    this.redirectDestinationKey(this.logoutRedirectUri)
+                ))
         ) {
             return;
         }
@@ -311,7 +304,8 @@ class KindeSDK extends runtime.BaseAPI {
         // Kinde logout is the canonical way to clear the Kinde server session.
         // Keep parity with the previous SDK behavior by using /logout?redirect=... as primary.
         const URLParsed = Url(this.logoutEndpoint, true);
-        URLParsed.query['redirect'] = this.logoutRedirectUri;
+        const redirectUri = this.logoutRedirectUri;
+        URLParsed.query['redirect'] = redirectUri;
 
         const logoutUrl = URLParsed.toString();
 
@@ -323,9 +317,17 @@ class KindeSDK extends runtime.BaseAPI {
             return false;
         }
 
+        const destination = this.redirectDestinationKey(redirectUri);
+        let armed = false;
         try {
             const canOpen = await Linking.canOpenURL(logoutUrl);
             if (!canOpen) return false;
+
+            KindeSDK.pendingLogouts.set(
+                destination,
+                (KindeSDK.pendingLogouts.get(destination) ?? 0) + 1
+            );
+            armed = true;
 
             const loggedOut = await new Promise<boolean>((resolve) => {
                 let cleanup = () => {
@@ -344,11 +346,7 @@ class KindeSDK extends runtime.BaseAPI {
                 const handler = (event: any) => {
                     const url = event?.url ? String(event.url) : '';
                     if (!url) return;
-                    if (
-                        !this.matchesRedirectRoute(url, this.logoutRedirectUri)
-                    ) {
-                        return;
-                    }
+                    if (!this.isLogoutReturn(url, redirectUri)) return;
                     cleanup();
                     resolve(true);
                 };
@@ -357,13 +355,10 @@ class KindeSDK extends runtime.BaseAPI {
                     'url',
                     handler
                 );
-                this.pendingLogoutCount++;
-
                 cleanup = () => {
                     if (cleanedUp) return;
                     cleanedUp = true;
                     clearTimeout(timeout);
-                    this.pendingLogoutCount--;
                     if (subscription?.remove) subscription.remove();
                     // Back-compat for older RN versions
                     if ((Linking as any).removeEventListener) {
@@ -396,7 +391,27 @@ class KindeSDK extends runtime.BaseAPI {
                 error?.message ?? String(error)
             );
             return false;
+        } finally {
+            // Awaiting the result keeps suppression active until all Linking
+            // listeners have seen the same event.
+            if (armed) {
+                const count = KindeSDK.pendingLogouts.get(destination) ?? 1;
+                if (count === 1) KindeSDK.pendingLogouts.delete(destination);
+                else KindeSDK.pendingLogouts.set(destination, count - 1);
+            }
         }
+    }
+
+    private isLogoutReturn(url: string, redirectUri: string) {
+        if (url === redirectUri) return true;
+        if (redirectUri.includes('#') || !url.startsWith(redirectUri)) {
+            return false;
+        }
+        const delimiter = url.charAt(redirectUri.length);
+        return (
+            delimiter === '#' ||
+            delimiter === (redirectUri.includes('?') ? '&' : '?')
+        );
     }
 
     /**

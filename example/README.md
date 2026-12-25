@@ -62,13 +62,18 @@ application client ID. Register these URLs in the Kinde dashboard:
 
 Do not put a client secret in the mobile app. On iOS the app delegate forwards
 OAuth callbacks to AppAuth before handling other links through React Native.
-On Android AppAuth receives the login callback and the main activity handles the
-distinct logout URL through React Native Linking. Receiving the logout return URL
-only shows that the browser returned; the local session is cleared before the
-browser opens. The SDK excludes the logout route from invitation handling.
-For separate login and logout destinations, invitation links on the logout
-host are ignored; if the configured destinations are shared, invitation links
-remain supported except while a logout is pending.
+On Android, a single callback activity sends OAuth responses to AppAuth and
+invitation links to the main activity. The main activity also handles the
+distinct logout URL through React Native Linking. Receiving the logout return
+URL does not confirm server-side sign-out; the local session is cleared before
+the browser opens.
+
+For separate login and logout destinations, the SDK excludes the logout route
+from invitation handling. A host-only logout URL reserves all paths on that
+host for the configured scheme and port. For a logout URL such as
+`myapp://host/logout`, `/logout` and its subpaths are excluded, but
+`/logout-invite` is not. If login and logout share a destination, invitations
+remain supported except while a logout is pending for that destination.
 
 The sample imports `react-native-url-polyfill/auto` from its entry point so
 `createPortalUrl` can validate custom-scheme return URLs on React Native.
