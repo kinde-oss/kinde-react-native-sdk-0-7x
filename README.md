@@ -24,6 +24,11 @@ You can also use the React Native 0.7x starter kit [here](https://github.com/ki
 
 To run the included example app (CocoaPods/Bundler/Ruby setup and run steps), see: [example/README.md](example/README.md)
 
+The SDK's React Native peer requirement remains **>= 0.73**. Development tooling
+and the native examples use **React Native 0.89.1 / React 19.3.0** and the New
+Architecture, requiring **iOS 15.1+ / Android API 24+** for the examples.
+Consumers must also meet the platform requirements of their own React Native version.
+
 ### Initial set up
 
 1. Clone the repository to your machine:
@@ -72,6 +77,24 @@ npm run build
   ...
 }
 ```
+
+### Portal return URLs with custom schemes
+
+When `createPortalUrl` receives a custom-scheme return URL (for example,
+`myapp://callback`), install `react-native-url-polyfill` and import its
+automatic setup from your app entry point before using the SDK:
+
+```bash
+npm install react-native-url-polyfill
+```
+
+```js
+import 'react-native-url-polyfill/auto';
+```
+
+React Native's built-in `URL` implementation may not expose custom-scheme
+hosts as required by portal URL validation. Apps with an existing
+WHATWG-compliant `URL` implementation do not need an additional polyfill.
 
 ### How to test
 

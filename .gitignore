@@ -61,6 +61,7 @@ project.xcworkspace
 /ios/*.xcworkspace/
 /example/ios/Pods/
 /example/ios/*.xcworkspace/
+/example/ios/.xcode.env.local
 
 # Bundler (iOS)
 /ios/.bundle/
@@ -76,6 +77,8 @@ project.xcworkspace
 build/
 .idea
 .gradle
+.cxx/
+.kotlin/
 local.properties
 *.iml
 
@@ -111,3 +114,4 @@ buck-out/
 
 # Serena mcp
 .serena
+.tsupgrader/
