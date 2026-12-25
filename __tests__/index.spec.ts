@@ -447,6 +447,30 @@ describe('KindeSDK', () => {
             loginSpy.mockRestore();
         });
 
+        test('suppresses invitations across instances with differing logout URIs', async () => {
+            const loginSpy = jest.spyOn(KindeSDK.prototype, 'login');
+            const logoutRedirect = 'myapp://callback/logout-a';
+            const otherClient = new KindeSDK(
+                configuration.issuer,
+                'myapp://callback/login',
+                configuration.clientId,
+                'myapp://callback/logout-b'
+            );
+            const pendingDestination =
+                otherClient.redirectDestinationKey(logoutRedirect);
+            KindeSDK.pendingLogouts.set(pendingDestination, 1);
+
+            try {
+                otherClient.handleDeepLink(
+                    `${logoutRedirect}?invitation_code=x`
+                );
+                expect(loginSpy).not.toHaveBeenCalled();
+            } finally {
+                KindeSDK.pendingLogouts.delete(pendingDestination);
+                loginSpy.mockRestore();
+            }
+        });
+
         test('suppresses invitations across the full logout event dispatch', async () => {
             const listeners: Array<(event: { url: string }) => void> = [];
             const subscribe = (

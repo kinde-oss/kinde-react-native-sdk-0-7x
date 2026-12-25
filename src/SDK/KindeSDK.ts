@@ -155,17 +155,16 @@ class KindeSDK extends runtime.BaseAPI {
     private handleDeepLink(url: string | null) {
         if (!url) return;
 
+        const incomingDestination = this.redirectDestinationKey(url);
         const isLogoutDestination = this.matchesRedirectRoute(
             url,
             this.logoutRedirectUri
         );
         if (
-            isLogoutDestination &&
-            (this.redirectDestinationKey(this.redirectUri) !==
-                this.redirectDestinationKey(this.logoutRedirectUri) ||
-                KindeSDK.pendingLogouts.has(
-                    this.redirectDestinationKey(this.logoutRedirectUri)
-                ))
+            KindeSDK.pendingLogouts.has(incomingDestination) ||
+            (isLogoutDestination &&
+                this.redirectDestinationKey(this.redirectUri) !==
+                    this.redirectDestinationKey(this.logoutRedirectUri))
         ) {
             return;
         }
