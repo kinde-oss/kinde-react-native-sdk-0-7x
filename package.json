@@ -96,6 +96,7 @@
         "react-native-app-auth": "^8.0.0",
         "react-native-get-random-values": "^1.11.0",
         "react-native-keychain": "^10.0.0",
+        "react-native-url-polyfill": "4.0.0",
         "react-test-renderer": "19.3.0",
         "rimraf": "^6.0.0",
         "typescript": "^7.0.0"

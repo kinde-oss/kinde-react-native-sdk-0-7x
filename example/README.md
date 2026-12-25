@@ -19,8 +19,9 @@ These are **not intended SDK consumer breaking changes**: the published runtime
 dependencies, peer ranges and public method signatures remain unchanged. The
 CLI/Babel/Jest/Metro tooling is development-only. Consumers do not have to
 upgrade their applications to React 19 or React Native 0.89 to use this SDK.
-The only SDK source adjustment normalizes an absent initial URL with `url ?? null`,
-retaining support for the older `string | null` result.
+The SDK normalizes an absent initial URL with `url ?? null` and distinguishes
+logout return routes from invitation links without relying on string-prefix
+matching.
 
 Keeping the SDK compatible is different from proving compatibility. CI includes
 a separate React Native 0.73 / React 18 build and test project; that job and native
@@ -64,7 +65,13 @@ OAuth callbacks to AppAuth before handling other links through React Native.
 On Android AppAuth receives the login callback and the main activity handles the
 distinct logout URL through React Native Linking. Receiving the logout return URL
 only shows that the browser returned; the local session is cleared before the
-browser opens. The SDK never starts an invitation login from the logout route.
+browser opens. The SDK excludes the logout route from invitation handling.
+For separate login and logout destinations, invitation links on the logout
+host are ignored; if the configured destinations are shared, invitation links
+remain supported except while a logout is pending.
+
+The sample imports `react-native-url-polyfill/auto` from its entry point so
+`createPortalUrl` can validate custom-scheme return URLs on React Native.
 
 ## iOS
 

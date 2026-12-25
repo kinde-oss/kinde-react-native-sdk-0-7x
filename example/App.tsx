@@ -1,5 +1,12 @@
 import { useMemo, useState } from 'react';
-import { SafeAreaView, Button, Text, View, ScrollView } from 'react-native';
+import {
+    SafeAreaView,
+    Button,
+    Text,
+    View,
+    ScrollView,
+    useColorScheme
+} from 'react-native';
 import KindeSDK from '../src/SDK/KindeSDK';
 
 // ⚠️ IMPORTANT: Update these values before running the example!
@@ -18,6 +25,22 @@ const kindeConfig = {
 export default function App() {
     const [status, setStatus] = useState<string>('Not authenticated');
     const [error, setError] = useState<string | null>(null);
+    const isDarkMode = useColorScheme() === 'dark';
+    const colors = isDarkMode
+        ? {
+              background: '#111827',
+              text: '#f9fafb',
+              errorBackground: '#7f1d1d',
+              errorText: '#fee2e2',
+              button: '#93c5fd'
+          }
+        : {
+              background: '#ffffff',
+              text: '#111827',
+              errorBackground: '#fee2e2',
+              errorText: '#991b1b',
+              button: '#2563eb'
+          };
 
     const client = useMemo(() => {
         // KindeSDK constructor signature (issuer, redirectUri, clientId, logoutRedirectUri, scope?)
@@ -63,20 +86,41 @@ export default function App() {
     };
 
     return (
-        <SafeAreaView style={{ flex: 1 }}>
+        <SafeAreaView style={{ flex: 1, backgroundColor: colors.background }}>
             <ScrollView contentContainerStyle={{ padding: 16 }}>
-                <Text style={{ fontSize: 20, fontWeight: '600' }}>
+                <Text
+                    style={{
+                        color: colors.text,
+                        fontSize: 20,
+                        fontWeight: '600'
+                    }}
+                >
                     KindeSDKRN sample
                 </Text>
-                <Text>Status: {status}</Text>
+                <Text style={{ color: colors.text }}>Status: {status}</Text>
                 {error ? (
-                    <View style={{ padding: 12, backgroundColor: '#fee2e2' }}>
-                        <Text style={{ color: '#991b1b' }}>{error}</Text>
+                    <View
+                        style={{
+                            padding: 12,
+                            backgroundColor: colors.errorBackground
+                        }}
+                    >
+                        <Text style={{ color: colors.errorText }}>{error}</Text>
                     </View>
                 ) : null}
-                <Button title="Login" onPress={onLogin} />
-                <Button title="Logout" onPress={onLogout} />
-                <Text style={{ marginTop: 12, opacity: 0.7 }}>
+                <Button title="Login" color={colors.button} onPress={onLogin} />
+                <Button
+                    title="Logout"
+                    color={colors.button}
+                    onPress={onLogout}
+                />
+                <Text
+                    style={{
+                        color: colors.text,
+                        marginTop: 12,
+                        opacity: 0.7
+                    }}
+                >
                     Set kindeConfig in example/App.tsx before testing.
                 </Text>
             </ScrollView>

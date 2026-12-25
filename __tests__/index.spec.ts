@@ -388,23 +388,28 @@ describe('KindeSDK', () => {
             loginSpy.mockRestore();
         });
 
-        test('does not start an invitation login from the distinct logout destination', async () => {
-            const loginSpy = jest.spyOn(KindeSDK.prototype, 'login');
-            const client = new KindeSDK(
-                configuration.issuer,
-                configuration.redirectUri,
-                configuration.clientId,
-                'myapp://kinde_logout'
-            );
+        test.each([
+            'myapp://user@kinde_logout?invitation_code=x',
+            'myapp://kinde_logout/?invitation_code=x',
+            'myapp://kinde_logout/other?invitation_code=x'
+        ])(
+            'does not start an invitation login from logout route %s',
+            async (url) => {
+                const loginSpy = jest.spyOn(KindeSDK.prototype, 'login');
+                const client = new KindeSDK(
+                    configuration.issuer,
+                    configuration.redirectUri,
+                    configuration.clientId,
+                    'myapp://kinde_logout'
+                );
 
-            client.handleDeepLink(
-                'myapp://user@kinde_logout?invitation_code=x'
-            );
+                client.handleDeepLink(url);
 
-            expect(loginSpy).not.toHaveBeenCalled();
+                expect(loginSpy).not.toHaveBeenCalled();
 
-            loginSpy.mockRestore();
-        });
+                loginSpy.mockRestore();
+            }
+        );
 
         test('allows invitations on a distinct path that shares a logout prefix', async () => {
             const loginSpy = jest.spyOn(KindeSDK.prototype, 'login');

@@ -117,6 +117,8 @@ class KindeSDK extends runtime.BaseAPI {
     private hasSameRedirectDestination(first: string, second: string) {
         const firstUrl = new Url(first);
         const secondUrl = new Url(second);
+        const firstPath = firstUrl.pathname.replace(/\/+$/, '');
+        const secondPath = secondUrl.pathname.replace(/\/+$/, '');
 
         return (
             firstUrl.protocol.toLowerCase() ===
@@ -124,7 +126,31 @@ class KindeSDK extends runtime.BaseAPI {
             firstUrl.hostname.toLowerCase() ===
                 secondUrl.hostname.toLowerCase() &&
             firstUrl.port === secondUrl.port &&
-            firstUrl.pathname === secondUrl.pathname
+            firstPath === secondPath
+        );
+    }
+
+    private matchesRedirectRoute(url: string, redirectUri: string) {
+        const incomingUrl = new Url(url);
+        const redirect = new Url(redirectUri);
+
+        if (
+            incomingUrl.protocol.toLowerCase() !==
+                redirect.protocol.toLowerCase() ||
+            incomingUrl.hostname.toLowerCase() !==
+                redirect.hostname.toLowerCase() ||
+            incomingUrl.port !== redirect.port
+        ) {
+            return false;
+        }
+
+        const routePath = redirect.pathname.replace(/\/+$/, '');
+        const incomingPath = incomingUrl.pathname.replace(/\/+$/, '');
+
+        return (
+            !routePath ||
+            incomingPath === routePath ||
+            incomingPath.startsWith(`${routePath}/`)
         );
     }
 
@@ -135,7 +161,7 @@ class KindeSDK extends runtime.BaseAPI {
     private handleDeepLink(url: string | null) {
         if (!url) return;
 
-        const isLogoutDestination = this.hasSameRedirectDestination(
+        const isLogoutDestination = this.matchesRedirectRoute(
             url,
             this.logoutRedirectUri
         );
@@ -319,10 +345,7 @@ class KindeSDK extends runtime.BaseAPI {
                     const url = event?.url ? String(event.url) : '';
                     if (!url) return;
                     if (
-                        !this.hasSameRedirectDestination(
-                            url,
-                            this.logoutRedirectUri
-                        )
+                        !this.matchesRedirectRoute(url, this.logoutRedirectUri)
                     ) {
                         return;
                     }

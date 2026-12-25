@@ -78,6 +78,24 @@ npm run build
 }
 ```
 
+### Portal return URLs with custom schemes
+
+When `createPortalUrl` receives a custom-scheme return URL (for example,
+`myapp://callback`), install `react-native-url-polyfill` and import its
+automatic setup from your app entry point before using the SDK:
+
+```bash
+npm install react-native-url-polyfill
+```
+
+```js
+import 'react-native-url-polyfill/auto';
+```
+
+React Native's built-in `URL` implementation may not expose custom-scheme
+hosts as required by portal URL validation. Apps with an existing
+WHATWG-compliant `URL` implementation do not need an additional polyfill.
+
 ### How to test
 
 To test the SDK, you just need to run the command:
