@@ -73,10 +73,10 @@
         "@react-native-community/cli": "21.1.2",
         "@react-native-community/cli-platform-android": "21.1.2",
         "@react-native-community/cli-platform-ios": "21.1.2",
-        "@react-native/babel-preset": "0.89.0",
-        "@react-native/community-cli-plugin": "0.89.0",
-        "@react-native/jest-preset": "0.89.0",
-        "@react-native/metro-config": "0.89.0",
+        "@react-native/babel-preset": "0.89.1",
+        "@react-native/community-cli-plugin": "0.89.1",
+        "@react-native/jest-preset": "0.89.1",
+        "@react-native/metro-config": "0.89.1",
         "@types/crypto-js": "^4.2.2",
         "@types/node": "^24.0.0",
         "@types/react": "^19.2.0",
@@ -92,7 +92,7 @@
         "metro-react-native-babel-preset": "^0.77.0",
         "prettier": "^3.0.0",
         "react": "19.3.0",
-        "react-native": "0.89.0",
+        "react-native": "0.89.1",
         "react-native-app-auth": "^8.0.0",
         "react-native-get-random-values": "^1.11.0",
         "react-native-keychain": "^10.0.0",
@@ -103,8 +103,8 @@
     },
     "peerDependencies": {
         "react-native": ">= 0.73",
-        "react-native-get-random-values": ">= 1.10",
         "react-native-app-auth": ">= 8.0",
+        "react-native-get-random-values": ">= 1.10",
         "react-native-keychain": ">= 10.0"
     },
     "overrides": {

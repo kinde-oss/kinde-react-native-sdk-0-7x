@@ -402,7 +402,12 @@ class KindeSDK extends runtime.BaseAPI {
         }
     }
 
-    private isLogoutReturn(url: string, redirectUri: string) {
+    private isLogoutReturn(returnedUrl: string, configuredUri: string) {
+        // Browsers may normalize an empty authority path to "/".
+        const withRootPath = (uri: string) =>
+            uri.replace(/^([a-z][a-z\d+.-]*:\/\/[^/?#]*)(?=[?#]|$)/i, '$1/');
+        const url = withRootPath(returnedUrl);
+        const redirectUri = withRootPath(configuredUri);
         if (url === redirectUri) return true;
         if (redirectUri.includes('#') || !url.startsWith(redirectUri)) {
             return false;

@@ -507,6 +507,41 @@ describe('KindeSDK', () => {
                 loginSpy.mockRestore();
             }
         });
+
+        test.each(['https://app.example.com/', 'https://app.example.com/?x=1'])(
+            'completes a host-only HTTPS logout on normalized return %s',
+            async (returnUrl) => {
+                let listener: (event: { url: string }) => void = () => {};
+                const client = new KindeSDK(
+                    configuration.issuer,
+                    configuration.redirectUri,
+                    configuration.clientId,
+                    'https://app.example.com'
+                );
+                Linking.addEventListener.mockImplementationOnce(
+                    (_event: string, handler: typeof listener) => {
+                        listener = handler;
+                        return { remove: jest.fn() };
+                    }
+                );
+                const returned = jest.fn();
+                const opened = new Promise<void>((resolve) =>
+                    Linking.openURL.mockImplementationOnce(async () =>
+                        resolve()
+                    )
+                );
+                const logout = client.logout().then(returned);
+                await opened;
+
+                listener({ url: 'https://app.example.com/other' });
+                await flushPromises();
+                expect(returned).not.toHaveBeenCalled();
+
+                listener({ url: returnUrl });
+                await logout;
+                expect(returned).toHaveBeenCalledWith(true);
+            }
+        );
     });
 
     describe('Redirect', () => {
