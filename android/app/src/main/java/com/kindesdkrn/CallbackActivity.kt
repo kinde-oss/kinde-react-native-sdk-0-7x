@@ -12,15 +12,8 @@ class CallbackActivity : Activity() {
         if (intent.action == Intent.ACTION_VIEW && uri != null &&
             uri.scheme == "com.kindesdkrn" && uri.host == "kinde_callback"
         ) {
-            val params = uri.queryParameterNames
-            val isInvitation = !uri.getQueryParameter("invitation_code").isNullOrEmpty() &&
-                "code" !in params && "error" !in params && "state" !in params
             val forward = Intent(Intent.ACTION_VIEW, uri)
-            if (isInvitation) {
-                forward.setClass(this, MainActivity::class.java)
-            } else {
-                forward.setClassName(this, "net.openid.appauth.RedirectUriReceiverActivity")
-            }
+            forward.setClassName(this, "net.openid.appauth.RedirectUriReceiverActivity")
             startActivity(forward)
         }
         finish()

@@ -46,7 +46,6 @@ class KindeSDK extends runtime.BaseAPI {
     public authBrowserOptions?: AuthBrowserOptions;
     private readonly minimumTokenValiditySeconds = 10;
     private static refreshInFlight = new Map<string, Promise<TokenResponse>>();
-    private static pendingLogouts = new Map<string, number>();
 
     /**
      * The constructor function takes in a bunch of parameters and sets them to the class properties
@@ -114,60 +113,12 @@ class KindeSDK extends runtime.BaseAPI {
             });
     }
 
-    private redirectDestinationKey(uri: string) {
-        const url = new Url(uri);
-        return JSON.stringify([
-            url.protocol,
-            url.hostname,
-            url.port,
-            url.pathname.replace(/\/+$/, '')
-        ]);
-    }
-
-    private matchesRedirectRoute(url: string, redirectUri: string) {
-        const incomingUrl = new Url(url);
-        const redirect = new Url(redirectUri);
-
-        if (
-            incomingUrl.protocol.toLowerCase() !==
-                redirect.protocol.toLowerCase() ||
-            incomingUrl.hostname.toLowerCase() !==
-                redirect.hostname.toLowerCase() ||
-            incomingUrl.port !== redirect.port
-        ) {
-            return false;
-        }
-
-        const routePath = redirect.pathname.replace(/\/+$/, '');
-        const incomingPath = incomingUrl.pathname.replace(/\/+$/, '');
-
-        return (
-            !routePath ||
-            incomingPath === routePath ||
-            incomingPath.startsWith(`${routePath}/`)
-        );
-    }
-
     /**
      * This function handles the deep link url that opens the app.
      * @param {string | null} url - The URL that triggered the deep link.
      */
     private handleDeepLink(url: string | null) {
         if (!url) return;
-
-        const incomingDestination = this.redirectDestinationKey(url);
-        const isLogoutDestination = this.matchesRedirectRoute(
-            url,
-            this.logoutRedirectUri
-        );
-        if (
-            KindeSDK.pendingLogouts.has(incomingDestination) ||
-            (isLogoutDestination &&
-                this.redirectDestinationKey(this.redirectUri) !==
-                    this.redirectDestinationKey(this.logoutRedirectUri))
-        ) {
-            return;
-        }
 
         const URLParsed = new Url(url, true);
         const { invitation_code: invitationCode } = URLParsed.query;
@@ -303,8 +254,7 @@ class KindeSDK extends runtime.BaseAPI {
         // Kinde logout is the canonical way to clear the Kinde server session.
         // Keep parity with the previous SDK behavior by using /logout?redirect=... as primary.
         const URLParsed = Url(this.logoutEndpoint, true);
-        const redirectUri = this.logoutRedirectUri;
-        URLParsed.query['redirect'] = redirectUri;
+        URLParsed.query['redirect'] = this.logoutRedirectUri;
 
         const logoutUrl = URLParsed.toString();
 
@@ -316,23 +266,14 @@ class KindeSDK extends runtime.BaseAPI {
             return false;
         }
 
-        const destination = this.redirectDestinationKey(redirectUri);
-        let armed = false;
         try {
             const canOpen = await Linking.canOpenURL(logoutUrl);
             if (!canOpen) return false;
-
-            KindeSDK.pendingLogouts.set(
-                destination,
-                (KindeSDK.pendingLogouts.get(destination) ?? 0) + 1
-            );
-            armed = true;
 
             const loggedOut = await new Promise<boolean>((resolve) => {
                 let cleanup = () => {
                     // assigned below
                 };
-                let cleanedUp = false;
 
                 const timeout = setTimeout(
                     () => {
@@ -345,7 +286,7 @@ class KindeSDK extends runtime.BaseAPI {
                 const handler = (event: any) => {
                     const url = event?.url ? String(event.url) : '';
                     if (!url) return;
-                    if (!this.isLogoutReturn(url, redirectUri)) return;
+                    if (!url.startsWith(this.logoutRedirectUri)) return;
                     cleanup();
                     resolve(true);
                 };
@@ -354,9 +295,8 @@ class KindeSDK extends runtime.BaseAPI {
                     'url',
                     handler
                 );
+
                 cleanup = () => {
-                    if (cleanedUp) return;
-                    cleanedUp = true;
                     clearTimeout(timeout);
                     if (subscription?.remove) subscription.remove();
                     // Back-compat for older RN versions
@@ -390,32 +330,7 @@ class KindeSDK extends runtime.BaseAPI {
                 error?.message ?? String(error)
             );
             return false;
-        } finally {
-            // Awaiting the result keeps suppression active until all Linking
-            // listeners have seen the same event.
-            if (armed) {
-                const count = KindeSDK.pendingLogouts.get(destination) ?? 1;
-                if (count === 1) KindeSDK.pendingLogouts.delete(destination);
-                else KindeSDK.pendingLogouts.set(destination, count - 1);
-            }
         }
-    }
-
-    private isLogoutReturn(returnedUrl: string, configuredUri: string) {
-        // Browsers may normalize an empty authority path to "/".
-        const withRootPath = (uri: string) =>
-            uri.replace(/^([a-z][a-z\d+.-]*:\/\/[^/?#]*)(?=[?#]|$)/i, '$1/');
-        const url = withRootPath(returnedUrl);
-        const redirectUri = withRootPath(configuredUri);
-        if (url === redirectUri) return true;
-        if (redirectUri.includes('#') || !url.startsWith(redirectUri)) {
-            return false;
-        }
-        const delimiter = url.charAt(redirectUri.length);
-        return (
-            delimiter === '#' ||
-            delimiter === (redirectUri.includes('?') ? '&' : '?')
-        );
     }
 
     /**
